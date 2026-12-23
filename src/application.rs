@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{
-    self, Align, Button, CentralPanel, Context, CursorIcon, Frame, Id, Key, KeyboardShortcut,
-    Label, Layout, Margin, Modal, Modifiers, Panel, RichText, ScrollArea, Sense, TextEdit, Ui,
-    UiBuilder, ViewportCommand,
+    self, Align, Button, CentralPanel, ComboBox, Context, CursorIcon, Frame, Id, Key,
+    KeyboardShortcut, Label, Layout, Margin, Modal, Modifiers, Panel, RichText, ScrollArea, Sense,
+    TextEdit, Ui, UiBuilder, ViewportCommand,
 };
 
 use crate::{
@@ -648,27 +648,34 @@ impl Application {
                 Dialogue::Parametres => {
                     ui.label(RichText::new("Paramètres").family(gras()).size(18.0));
                     ui.add_space(8.0);
-                    titre_de_section(ui, "Base de données");
-                    ui.label(
-                        "L'export enregistre toutes vos pages et vos images dans un seul fichier.",
-                    );
-                    if ui.button("Exporter la base…").clicked() {
-                        choix = Some(Choix::Demander(Action::Exporter));
-                    }
-                    ui.add_space(8.0);
-                    ui.label(
-                        "L'import ajoute les pages d'un fichier à votre wiki, ou remplace tout \
-                         votre wiki.",
-                    );
-                    if ui.button("Importer une base…").clicked() {
-                        choix = Some(Choix::Demander(Action::Importer));
-                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Base de données");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let fenetre_parametres = ui.layer_id();
+                            ComboBox::from_id_salt("base")
+                                .selected_text("Importer ou exporter")
+                                .width(200.0)
+                                .show_ui(ui, |ui| {
+                                    // Sinon, un clic très bref peut ouvrir le
+                                    // menu derrière la fenêtre.
+                                    ui.ctx().set_sublayer(fenetre_parametres, ui.layer_id());
+                                    if ui.selectable_label(false, "Importer…").clicked() {
+                                        choix = Some(Choix::Demander(Action::Importer));
+                                    }
+                                    if ui.selectable_label(false, "Exporter…").clicked() {
+                                        choix = Some(Choix::Demander(Action::Exporter));
+                                    }
+                                });
+                        });
+                    });
                     ui.add_space(12.0);
                     ui.separator();
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Fermer").clicked() {
-                            choix = Some(Choix::Rester);
-                        }
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Fermer").clicked() {
+                                choix = Some(Choix::Rester);
+                            }
+                        });
                     });
                 }
                 Dialogue::Abandonner(action) => {

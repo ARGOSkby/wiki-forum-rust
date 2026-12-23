@@ -27,10 +27,10 @@ l'écrivant dans une page, et disparaît avec la dernière page qui l'utilise.
 
 ## Exporter et importer
 
-Le bouton « Paramètres », en haut à droite, ouvre la fenêtre qui permet
-d'exporter et d'importer la base. L'export réunit tout le wiki, pages et images,
-dans un seul fichier `.db`, pour le sauvegarder ou l'emporter sur un autre PC. À
-l'import, deux choix :
+Le bouton « Paramètres », en haut à droite, ouvre une fenêtre avec un menu
+déroulant pour importer ou exporter la base. L'export réunit tout le wiki, pages
+et images, dans un seul fichier `.db`, pour le sauvegarder ou l'emporter sur un
+autre PC. À l'import, deux choix :
 
 - **Ajouter à mon wiki** garde toutes les pages actuelles. Une page identique
   n'est pas ajoutée deux fois. Si deux pages ont le même titre mais un contenu
