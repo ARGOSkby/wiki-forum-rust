@@ -1,0 +1,653 @@
+//! Analyse et affichage du Markdown.
+//!
+//! Le texte est d'abord converti en une liste de blocs, que l'on peut garder
+//! d'une image à l'autre, puis ces blocs sont dessinés avec egui.
+
+use std::path::{Component, Path, PathBuf};
+
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText,
+    Stroke, TextStyle, Ui, vec2,
+};
+use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
+
+use crate::apparence::{TAILLE_TEXTE, gras};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Style {
+    gras: bool,
+    italique: bool,
+    barre: bool,
+    code: bool,
+    lien: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Fragment {
+    Texte(Style, String),
+    Image { source: String, description: String },
+    SautDeLigne,
+}
+
+type Ligne = Vec<Fragment>;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Bloc {
+    Titre(u8, Ligne),
+    Paragraphe(Ligne),
+    Code(String),
+    Citation(Vec<Bloc>),
+    Liste {
+        debut: Option<u64>,
+        elements: Vec<Element>,
+    },
+    /// La première ligne contient les en-têtes.
+    Tableau {
+        alignements: Vec<Alignment>,
+        lignes: Vec<Vec<Ligne>>,
+    },
+    Separateur,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Element {
+    /// Pour une liste de tâches : la case est-elle cochée ?
+    coche: Option<bool>,
+    blocs: Vec<Bloc>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Document(Vec<Bloc>);
+
+fn evenements(source: &str) -> Parser<'_> {
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    Parser::new_ext(source, options)
+}
+
+/// Le texte sans la mise en forme, sur une seule ligne.
+pub fn texte_brut(source: &str) -> String {
+    let mut texte = String::new();
+    for evenement in evenements(source) {
+        match evenement {
+            Event::Text(t) | Event::Code(t) | Event::Html(t) | Event::InlineHtml(t) => {
+                texte.push_str(&t);
+            }
+            Event::SoftBreak | Event::HardBreak | Event::End(TagEnd::TableCell) => texte.push(' '),
+            Event::End(fin) if !est_en_ligne(fin) => texte.push(' '),
+            _ => {}
+        }
+    }
+    crate::texte::nettoyer(&texte)
+}
+
+fn est_en_ligne(fin: TagEnd) -> bool {
+    matches!(
+        fin,
+        TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image
+    )
+}
+
+impl Document {
+    pub fn analyser(source: &str) -> Self {
+        let mut parser = evenements(source);
+        Self(lire_blocs(&mut parser).blocs)
+    }
+
+    pub fn est_vide(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// `images` est le dossier où chercher les images des pages.
+    pub fn afficher(&self, ui: &mut Ui, images: &Path) {
+        ui.scope(|ui| {
+            // Sinon la première ligne d'un paragraphe a la hauteur d'un bouton.
+            ui.spacing_mut().interact_size.y = 0.0;
+            afficher_blocs(ui, &self.0, images);
+        });
+    }
+}
+
+/// Lit les blocs jusqu'à la fin du conteneur en cours. Du texte peut s'y
+/// trouver directement (listes serrées) : il forme alors un paragraphe.
+fn lire_blocs(parser: &mut Parser) -> Element {
+    let mut element = Element::default();
+    let mut ligne = Ligne::new();
+    let mut style = Vec::new();
+
+    while let Some(evenement) = parser.next() {
+        let bloc = match evenement {
+            Event::TaskListMarker(coche) => {
+                element.coche = Some(coche);
+                continue;
+            }
+            Event::Rule => Bloc::Separateur,
+            Event::Start(debut) => match debut {
+                Tag::Paragraph => Bloc::Paragraphe(lire_ligne(parser)),
+                Tag::Heading { level, .. } => Bloc::Titre(level as u8, lire_ligne(parser)),
+                Tag::CodeBlock(_) => Bloc::Code(lire_texte(parser)),
+                Tag::HtmlBlock => {
+                    let html = lire_texte(parser);
+                    Bloc::Paragraphe(vec![Fragment::Texte(Style::default(), html)])
+                }
+                Tag::BlockQuote(_) => Bloc::Citation(lire_blocs(parser).blocs),
+                Tag::List(debut) => {
+                    let mut elements = Vec::new();
+                    while let Some(Event::Start(Tag::Item)) = parser.next() {
+                        elements.push(lire_blocs(parser));
+                    }
+                    Bloc::Liste { debut, elements }
+                }
+                Tag::Table(alignements) => {
+                    let mut lignes = Vec::new();
+                    // En-tête puis lignes, chacune étant une suite de cellules.
+                    while let Some(Event::Start(_)) = parser.next() {
+                        let mut cellules = Vec::new();
+                        while let Some(Event::Start(_)) = parser.next() {
+                            cellules.push(lire_ligne(parser));
+                        }
+                        lignes.push(cellules);
+                    }
+                    Bloc::Tableau { alignements, lignes }
+                }
+                en_ligne => {
+                    lire_fragment(Event::Start(en_ligne), parser, &mut style, &mut ligne);
+                    continue;
+                }
+            },
+            Event::End(fin) if !est_en_ligne(fin) => break,
+            en_ligne => {
+                lire_fragment(en_ligne, parser, &mut style, &mut ligne);
+                continue;
+            }
+        };
+        if !ligne.is_empty() {
+            element.blocs.push(Bloc::Paragraphe(std::mem::take(&mut ligne)));
+        }
+        element.blocs.push(bloc);
+    }
+    if !ligne.is_empty() {
+        element.blocs.push(Bloc::Paragraphe(ligne));
+    }
+    element
+}
+
+/// Lit le texte mis en forme jusqu'à la fin du bloc en cours.
+fn lire_ligne(parser: &mut Parser) -> Ligne {
+    let mut ligne = Ligne::new();
+    let mut styles = Vec::new();
+    while let Some(evenement) = parser.next() {
+        if matches!(evenement, Event::End(fin) if !est_en_ligne(fin)) {
+            break;
+        }
+        lire_fragment(evenement, parser, &mut styles, &mut ligne);
+    }
+    ligne
+}
+
+/// `styles` est la pile des mises en forme ouvertes ; la dernière s'applique.
+fn lire_fragment(evt: Event, parser: &mut Parser, styles: &mut Vec<Style>, ligne: &mut Ligne) {
+    let courant = styles.last().cloned().unwrap_or_default();
+    match evt {
+        Event::Start(Tag::Image { dest_url, .. }) => {
+            let description = lire_texte(parser);
+            ligne.push(Fragment::Image { source: dest_url.into_string(), description });
+        }
+        Event::Start(debut) => styles.push(match debut {
+            Tag::Strong => Style { gras: true, ..courant },
+            Tag::Emphasis => Style { italique: true, ..courant },
+            Tag::Strikethrough => Style { barre: true, ..courant },
+            Tag::Link { dest_url, .. } => Style { lien: Some(dest_url.into_string()), ..courant },
+            _ => courant,
+        }),
+        Event::End(_) => {
+            styles.pop();
+        }
+        Event::Code(t) => {
+            ligne.push(Fragment::Texte(Style { code: true, ..courant }, t.into_string()));
+        }
+        Event::Text(t) | Event::InlineHtml(t) | Event::Html(t) => ajouter_texte(ligne, courant, &t),
+        Event::SoftBreak => ajouter_texte(ligne, courant, " "),
+        Event::HardBreak => ligne.push(Fragment::SautDeLigne),
+        _ => {}
+    }
+}
+
+fn ajouter_texte(ligne: &mut Ligne, style: Style, texte: &str) {
+    match ligne.last_mut() {
+        Some(Fragment::Texte(s, t)) if *s == style => t.push_str(texte),
+        _ => ligne.push(Fragment::Texte(style, texte.to_owned())),
+    }
+}
+
+/// Texte seul, jusqu'à la fin de l'élément en cours.
+fn lire_texte(parser: &mut Parser) -> String {
+    let mut texte = String::new();
+    let mut profondeur = 0;
+    for evenement in parser {
+        match evenement {
+            Event::Start(_) => profondeur += 1,
+            Event::End(_) if profondeur == 0 => break,
+            Event::End(_) => profondeur -= 1,
+            Event::Text(t) | Event::Code(t) | Event::Html(t) | Event::InlineHtml(t) => {
+                texte.push_str(&t);
+            }
+            Event::SoftBreak | Event::HardBreak => texte.push(' '),
+            _ => {}
+        }
+    }
+    texte.truncate(texte.trim_end().len());
+    texte
+}
+
+// ---------------------------------------------------------------- Affichage
+
+fn afficher_blocs(ui: &mut Ui, blocs: &[Bloc], images: &Path) {
+    for (i, bloc) in blocs.iter().enumerate() {
+        if i > 0 {
+            let espace = if matches!(bloc, Bloc::Titre(..)) { 14.0 } else { 6.0 };
+            ui.add_space(espace);
+        }
+        ui.push_id(i, |ui| afficher_bloc(ui, bloc, images));
+    }
+}
+
+fn afficher_bloc(ui: &mut Ui, bloc: &Bloc, images: &Path) {
+    match bloc {
+        Bloc::Titre(niveau, ligne) => {
+            let taille = match niveau {
+                1 => 27.0,
+                2 => 22.0,
+                3 => 18.5,
+                _ => 16.0,
+            };
+            afficher_ligne(ui, ligne, taille, true, images);
+            if *niveau <= 2 {
+                ui.separator();
+            }
+        }
+        Bloc::Paragraphe(ligne) => afficher_ligne(ui, ligne, TAILLE_TEXTE, false, images),
+        Bloc::Code(code) => {
+            Frame::new()
+                .fill(ui.visuals().faint_bg_color)
+                .corner_radius(6)
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    egui::ScrollArea::horizontal().show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(code).monospace()).extend());
+                    });
+                });
+        }
+        Bloc::Citation(blocs) => {
+            let reponse = Frame::new()
+                .inner_margin(Margin { left: 16, right: 0, top: 2, bottom: 2 })
+                .show(ui, |ui| {
+                    ui.visuals_mut().override_text_color = Some(ui.visuals().weak_text_color());
+                    afficher_blocs(ui, blocs, images);
+                })
+                .response;
+            let barre = egui::Rect::from_min_size(
+                reponse.rect.min + vec2(2.0, 0.0),
+                vec2(4.0, reponse.rect.height()),
+            );
+            let couleur = ui.visuals().widgets.noninteractive.bg_stroke.color;
+            ui.painter().rect_filled(barre, CornerRadius::same(2), couleur);
+        }
+        Bloc::Liste { debut, elements } => {
+            for (i, element) in elements.iter().enumerate() {
+                ui.push_id(i, |ui| afficher_element(ui, *debut, i, element, images));
+            }
+        }
+        Bloc::Tableau { alignements, lignes } => afficher_tableau(ui, alignements, lignes, images),
+        Bloc::Separateur => {
+            ui.separator();
+        }
+    }
+}
+
+fn afficher_element(ui: &mut Ui, debut: Option<u64>, i: usize, element: &Element, images: &Path) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let puce = match debut {
+            Some(debut) => format!("{}.", debut + i as u64),
+            None => "•".to_owned(),
+        };
+        let largeur = if debut.is_some() { 30.0 } else { 20.0 };
+        let hauteur = ui.text_style_height(&TextStyle::Body);
+        ui.allocate_ui_with_layout(
+            vec2(largeur, hauteur),
+            Layout::right_to_left(Align::Min),
+            |ui| {
+                ui.set_min_width(largeur);
+                match element.coche {
+                    Some(coche) => dessiner_case(ui, coche),
+                    None => {
+                        ui.label(puce);
+                    }
+                }
+            },
+        );
+        ui.vertical(|ui| afficher_blocs(ui, &element.blocs, images));
+    });
+}
+
+/// Case d'une liste de tâches, non cliquable.
+fn dessiner_case(ui: &mut Ui, coche: bool) {
+    let hauteur = ui.text_style_height(&TextStyle::Body);
+    let (zone, reponse) = ui.allocate_exact_size(vec2(14.0, hauteur), egui::Sense::hover());
+    reponse.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, false, coche, ""));
+    let case = egui::Rect::from_center_size(zone.center(), vec2(13.0, 13.0));
+    let trait_ = Stroke::new(1.3, ui.visuals().text_color());
+    ui.painter().rect_stroke(case, 3, trait_, egui::StrokeKind::Inside);
+    if coche {
+        let p = |x: f32, y: f32| case.min + vec2(x, y);
+        ui.painter().line(vec![p(3.2, 6.8), p(5.6, 9.4), p(10.0, 3.8)], trait_);
+    }
+}
+
+fn texte_mis_en_forme(texte: &str, style: &Style, taille: f32, en_gras: bool) -> RichText {
+    let mut rendu = RichText::new(texte).size(taille);
+    if style.gras || en_gras {
+        rendu = rendu.family(gras()).strong();
+    }
+    if style.italique {
+        rendu = rendu.italics();
+    }
+    if style.barre {
+        rendu = rendu.strikethrough();
+    }
+    if style.code {
+        rendu = rendu.code().size(taille * 0.93);
+    }
+    rendu
+}
+
+fn afficher_ligne(ui: &mut Ui, ligne: &Ligne, taille: f32, en_gras: bool, images: &Path) {
+    // Une image occupe sa propre ligne ; le reste s'écoule normalement.
+    for partie in ligne.chunk_by(|a, b| !est_coupure(a) && !est_coupure(b)) {
+        match &partie[0] {
+            Fragment::Image { source, description } => {
+                afficher_image(ui, source, description, images);
+            }
+            // Le changement de partie suffit à passer à la ligne.
+            Fragment::SautDeLigne => {}
+            Fragment::Texte(..) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for fragment in partie {
+                        let Fragment::Texte(style, texte) = fragment else { continue };
+                        let rendu = texte_mis_en_forme(texte, style, taille, en_gras);
+                        match &style.lien {
+                            Some(lien) if lien_autorise(lien) => {
+                                ui.hyperlink_to(rendu, lien).on_hover_text(lien);
+                            }
+                            _ => {
+                                ui.label(rendu);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn est_coupure(fragment: &Fragment) -> bool {
+    !matches!(fragment, Fragment::Texte(..))
+}
+
+/// Seuls les liens web et les adresses mail s'ouvrent : un lien vers un
+/// programme ou un fichier du PC reste du simple texte.
+fn lien_autorise(lien: &str) -> bool {
+    let lien = lien.to_ascii_lowercase();
+    ["http://", "https://", "mailto:"].iter().any(|debut| lien.starts_with(debut))
+}
+
+/// Chemin d'une image, si elle se trouve bien dans le dossier des images.
+fn chemin_image(source: &str, images: &Path) -> Option<PathBuf> {
+    let source = source.replace("%20", " ").replace('\\', "/");
+    let relatif = Path::new(&source);
+    let interne = !source.contains(':')
+        && relatif.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    interne.then(|| images.join(relatif)).filter(|chemin| chemin.is_file())
+}
+
+fn afficher_image(ui: &mut Ui, source: &str, description: &str, images: &Path) {
+    match chemin_image(source, images) {
+        Some(chemin) => {
+            let uri = format!("file://{}", chemin.display());
+            ui.add(
+                egui::Image::from_uri(uri)
+                    .alt_text(description)
+                    .fit_to_original_size(1.0)
+                    .max_width(ui.available_width()),
+            );
+        }
+        None => {
+            ui.label(RichText::new(format!("[Image introuvable : {source}]")).weak().italics())
+                .on_hover_text("Placez l'image dans le dossier « donnees/images ».");
+        }
+    }
+}
+
+fn afficher_tableau(ui: &mut Ui, alignements: &[Alignment], lignes: &[Vec<Ligne>], images: &Path) {
+    const MARGE: f32 = 8.0;
+    let colonnes = alignements.len();
+    if colonnes == 0 {
+        return;
+    }
+
+    // Largeur idéale de chaque colonne, réduite si le tableau ne tient pas.
+    let mut largeurs = vec![30.0_f32; colonnes];
+    for (l, ligne) in lignes.iter().enumerate() {
+        for (largeur, cellule) in largeurs.iter_mut().zip(ligne) {
+            *largeur = largeur.max(largeur_naturelle(ui, cellule, l == 0) + 2.0);
+        }
+    }
+    let disponible = ui.available_width() - colonnes as f32 * 2.0 * MARGE - 2.0;
+    repartir(&mut largeurs, disponible);
+
+    let bordure = ui.visuals().widgets.noninteractive.bg_stroke;
+    let total = largeurs.iter().sum::<f32>() + colonnes as f32 * 2.0 * MARGE;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        for (l, ligne) in lignes.iter().enumerate() {
+            let fond = ui.painter().add(egui::Shape::Noop);
+            let zone = ui
+                .horizontal_top(|ui| {
+                    for (c, cellule) in ligne.iter().enumerate().take(colonnes) {
+                        let alignement = match alignements[c] {
+                            Alignment::Center => Align::Center,
+                            Alignment::Right => Align::Max,
+                            _ => Align::Min,
+                        };
+                        Frame::new().inner_margin(Margin::symmetric(MARGE as i8, 5)).show(
+                            ui,
+                            |ui| {
+                                ui.allocate_ui_with_layout(
+                                    vec2(largeurs[c], 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_width(largeurs[c]);
+                                        let marge =
+                                            largeurs[c] - largeur_naturelle(ui, cellule, l == 0);
+                                        let decalage = match alignement {
+                                            Align::Min => 0.0,
+                                            Align::Center => marge / 2.0,
+                                            Align::Max => marge - 1.0,
+                                        };
+                                        ui.horizontal_top(|ui| {
+                                            if decalage > 0.0 {
+                                                ui.add_space(decalage);
+                                            }
+                                            ui.vertical(|ui| {
+                                                afficher_ligne(
+                                                    ui,
+                                                    cellule,
+                                                    TAILLE_TEXTE,
+                                                    l == 0,
+                                                    images,
+                                                );
+                                            });
+                                        });
+                                    },
+                                );
+                            },
+                        );
+                    }
+                })
+                .response
+                .rect;
+            let zone = egui::Rect::from_min_size(zone.min, vec2(total, zone.height()));
+            let couleur = if l == 0 { ui.visuals().faint_bg_color } else { Color32::TRANSPARENT };
+            ui.painter().set(fond, egui::Shape::rect_filled(zone, 0, couleur));
+            ui.painter().rect_stroke(zone, 0, bordure, egui::StrokeKind::Middle);
+            let mut x = zone.left();
+            for largeur in &largeurs[..colonnes - 1] {
+                x += largeur + 2.0 * MARGE;
+                ui.painter().vline(x, zone.y_range(), bordure);
+            }
+        }
+    });
+}
+
+fn largeur_naturelle(ui: &Ui, ligne: &Ligne, en_gras: bool) -> f32 {
+    ligne
+        .iter()
+        .map(|fragment| match fragment {
+            Fragment::Texte(style, texte) => {
+                let famille = match style {
+                    Style { code: true, .. } => FontFamily::Monospace,
+                    Style { gras: true, .. } => gras(),
+                    _ if en_gras => gras(),
+                    _ => FontFamily::Proportional,
+                };
+                let police = FontId::new(TAILLE_TEXTE, famille);
+                let mise_en_page = |f: &mut egui::epaint::text::FontsView<'_>| {
+                    f.layout_no_wrap(texte.clone(), police, Color32::WHITE).size().x
+                };
+                ui.fonts_mut(mise_en_page)
+            }
+            Fragment::Image { .. } => 160.0,
+            Fragment::SautDeLigne => 0.0,
+        })
+        .sum()
+}
+
+/// Réduit les colonnes les plus larges jusqu'à ce que l'ensemble tienne.
+fn repartir(largeurs: &mut [f32], disponible: f32) {
+    let mut triees = largeurs.to_vec();
+    triees.sort_by(f32::total_cmp);
+    let mut reste = disponible.max(0.0);
+    for (i, &largeur) in triees.iter().enumerate() {
+        let part = reste / (triees.len() - i) as f32;
+        if largeur > part {
+            // Toutes les colonnes suivantes sont au moins aussi larges.
+            for l in largeurs.iter_mut() {
+                *l = l.min(part.max(30.0));
+            }
+            return;
+        }
+        reste -= largeur;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blocs(source: &str) -> Vec<Bloc> {
+        Document::analyser(source).0
+    }
+
+    fn texte(t: &str) -> Fragment {
+        Fragment::Texte(Style::default(), t.into())
+    }
+
+    #[test]
+    fn mise_en_forme_imbriquee() {
+        let gras = Style { gras: true, ..Default::default() };
+        let gras_italique = Style { italique: true, ..gras.clone() };
+        assert_eq!(
+            blocs("a **b *c* d** e"),
+            [Bloc::Paragraphe(vec![
+                texte("a "),
+                Fragment::Texte(gras.clone(), "b ".into()),
+                Fragment::Texte(gras_italique, "c".into()),
+                Fragment::Texte(gras, " d".into()),
+                texte(" e"),
+            ])]
+        );
+    }
+
+    #[test]
+    fn listes_imbriquees_et_taches() {
+        let b = blocs("- [x] fait\n- [ ] à faire\n  1. sous\n  2. liste\n\nfin");
+        let Bloc::Liste { debut: None, elements } = &b[0] else { panic!("{b:?}") };
+        assert_eq!(elements[0].coche, Some(true));
+        assert_eq!(elements[0].blocs, [Bloc::Paragraphe(vec![texte("fait")])]);
+        assert_eq!(elements[1].coche, Some(false));
+        let Bloc::Liste { debut: Some(1), elements } = &elements[1].blocs[1] else {
+            panic!("{b:?}")
+        };
+        assert_eq!(elements.len(), 2);
+        assert_eq!(b[1], Bloc::Paragraphe(vec![texte("fin")]));
+    }
+
+    #[test]
+    fn tableau_puis_suite() {
+        let b = blocs(
+            "| A | B |\n|---|--:|\n| 1 | **2** |\n| 3 | 4 |\n\n> cité\n\n```rust\nfn x() {}\n```\n\n---",
+        );
+        let Bloc::Tableau { alignements, lignes } = &b[0] else { panic!("{b:?}") };
+        assert_eq!(alignements, &[Alignment::None, Alignment::Right]);
+        assert_eq!(lignes.len(), 3);
+        assert_eq!(lignes[2], [vec![texte("3")], vec![texte("4")]]);
+        assert_eq!(b[1], Bloc::Citation(vec![Bloc::Paragraphe(vec![texte("cité")])]));
+        assert_eq!(b[2], Bloc::Code("fn x() {}".into()));
+        assert_eq!(b[3], Bloc::Separateur);
+    }
+
+    #[test]
+    fn le_html_reste_visible() {
+        assert_eq!(blocs("<b>x</b>"), [Bloc::Paragraphe(vec![texte("<b>x</b>")])]);
+        assert_eq!(blocs("<div>\nx\n</div>"), [Bloc::Paragraphe(vec![texte("<div>\nx\n</div>")])]);
+    }
+
+    #[test]
+    fn texte_brut_sans_syntaxe() {
+        assert_eq!(
+            texte_brut(
+                "# Titre\n\nUn **mot**, [lien](http://x.fr)\nsuite\n\n- a\n- b\n\n|x|y|\n|-|-|\n|1|2|"
+            ),
+            "Titre Un mot, lien suite a b x y 1 2"
+        );
+    }
+
+    #[test]
+    fn liens_et_images_restreints() {
+        assert!(lien_autorise("https://exemple.fr"));
+        assert!(!lien_autorise("file:///C:/Windows/System32/calc.exe"));
+        assert!(!lien_autorise("C:\\programme.exe"));
+
+        let dossier = tempfile::tempdir().unwrap();
+        let images = dossier.path().join("images");
+        std::fs::create_dir(&images).unwrap();
+        std::fs::write(images.join("ma photo.png"), "").unwrap();
+        std::fs::write(dossier.path().join("secret.png"), "").unwrap();
+        assert!(chemin_image("ma%20photo.png", &images).is_some());
+        assert!(chemin_image("../secret.png", &images).is_none());
+        assert!(chemin_image("absente.png", &images).is_none());
+        assert!(chemin_image("https://x.fr/a.png", &images).is_none());
+    }
+
+    #[test]
+    fn colonnes_reparties() {
+        let mut l = vec![50.0, 400.0, 300.0];
+        repartir(&mut l, 1000.0);
+        assert_eq!(l, [50.0, 400.0, 300.0]);
+        repartir(&mut l, 450.0);
+        assert_eq!(l, [50.0, 200.0, 200.0]);
+    }
+}
