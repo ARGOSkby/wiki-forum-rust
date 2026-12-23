@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-  workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,9 +12,14 @@ permissions:
 jobs:
   compiler:
     runs-on: windows-latest
+    env:
+      # Les infos de débogage doublent la taille du cache, sans servir ici.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable && rustup default stable
+      # Garde les dépendances compilées d'une exécution à l'autre.
+      - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
       - run: cargo build --release --locked
       - uses: actions/upload-artifact@v4

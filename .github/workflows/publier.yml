@@ -8,20 +8,44 @@ permissions:
   contents: read
 
 jobs:
-  compiler:
-    if: github.ref == 'refs/heads/main'
-    uses: ./.github/workflows/windows.yml
-
   publier:
-    needs: compiler
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@v4
+      # Le workflow « Windows » teste et compile déjà chaque commit de main :
+      # on publie son exécutable au lieu de le recompiler.
+      - name: Attendre la compilation de ce commit
+        id: compilation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          while true; do
+            read -r id etat resultat < <(gh api \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/windows.yml/runs?branch=main&head_sha=$GITHUB_SHA" \
+              --jq '.workflow_runs[0] | "\(.id // "aucune") \(.status) \(.conclusion)"')
+            if [ "$id" = aucune ]; then
+              echo "::error::Ce commit n'a pas été compilé. Lancez le workflow « Windows » sur main, puis recommencez."
+              exit 1
+            fi
+            [ "$etat" = completed ] && break
+            echo "Compilation $id en cours…"
+            sleep 15
+          done
+          if [ "$resultat" != success ]; then
+            echo "::error::La compilation $id de ce commit n'a pas réussi : rien n'est publié."
+            exit 1
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           name: wiki-forum
+          run-id: ${{ steps.compilation.outputs.id }}
+          github-token: ${{ github.token }}
       - name: Créer la release
         env:
           GH_TOKEN: ${{ github.token }}
