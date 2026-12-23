@@ -114,6 +114,7 @@ enum Action {
 }
 
 enum Dialogue {
+    Parametres,
     Abandonner(Action),
     Supprimer {
         id: i64,
@@ -328,7 +329,7 @@ impl Application {
             // Pendant l'édition, la recherche passe par la confirmation : le
             // texte tapé n'est retenu que si l'éditeur n'a rien à perdre.
             let mut texte = self.filtre.texte.clone();
-            let largeur = (ui.available_width() - 270.0).clamp(160.0, 520.0);
+            let largeur = (ui.available_width() - 332.0).clamp(160.0, 520.0);
             let champ = ui.add(
                 TextEdit::singleline(&mut texte)
                     .id(Id::unique("recherche"))
@@ -353,14 +354,9 @@ impl Application {
                 if bouton.clicked() || ui.input_mut(|i| i.consume_shortcut(&NOUVELLE)) {
                     actions.push(Action::Creer);
                 }
-                ui.menu_button("Base", |ui| {
-                    if ui.button("Exporter la base…").clicked() {
-                        actions.push(Action::Exporter);
-                    }
-                    if ui.button("Importer une base…").clicked() {
-                        actions.push(Action::Importer);
-                    }
-                });
+                if ui.button("Paramètres").clicked() {
+                    self.dialogue = Some(Dialogue::Parametres);
+                }
             });
         });
     }
@@ -636,6 +632,8 @@ impl Application {
     fn afficher_dialogue(&mut self, ctx: &Context, fenetre: &eframe::Frame) {
         enum Choix {
             Rester,
+            /// Exécuter, après confirmation si une page modifiée serait perdue.
+            Demander(Action),
             Executer(Action),
             EnregistrerPuis(Action),
             Importer(Mode),
@@ -647,6 +645,32 @@ impl Application {
         let modal = Modal::new(Id::unique("dialogue")).frame(cadre).show(ctx, |ui| {
             ui.set_width(440.0);
             match dialogue {
+                Dialogue::Parametres => {
+                    ui.label(RichText::new("Paramètres").family(gras()).size(18.0));
+                    ui.add_space(8.0);
+                    titre_de_section(ui, "Base de données");
+                    ui.label(
+                        "L'export enregistre toutes vos pages et vos images dans un seul fichier.",
+                    );
+                    if ui.button("Exporter la base…").clicked() {
+                        choix = Some(Choix::Demander(Action::Exporter));
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        "L'import ajoute les pages d'un fichier à votre wiki, ou remplace tout \
+                         votre wiki.",
+                    );
+                    if ui.button("Importer une base…").clicked() {
+                        choix = Some(Choix::Demander(Action::Importer));
+                    }
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Fermer").clicked() {
+                            choix = Some(Choix::Rester);
+                        }
+                    });
+                }
                 Dialogue::Abandonner(action) => {
                     ui.label(
                         RichText::new("Enregistrer les modifications ?").family(gras()).size(18.0),
@@ -751,6 +775,16 @@ impl Application {
         let dialogue = self.dialogue.take();
         match choix {
             Choix::Rester => {}
+            Choix::Demander(action) => {
+                // Annuler le choix du fichier ramène aux paramètres. Une erreur
+                // s'affiche dans la fenêtre principale, donc sans eux.
+                self.dialogue = dialogue;
+                self.erreur = None;
+                self.demander(action, ctx, fenetre);
+                if self.erreur.is_some() {
+                    self.dialogue = None;
+                }
+            }
             Choix::Executer(action) => self.executer(action, ctx, fenetre),
             Choix::EnregistrerPuis(action) => {
                 if self.enregistrer() {
