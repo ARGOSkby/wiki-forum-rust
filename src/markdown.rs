@@ -269,7 +269,7 @@ fn afficher_bloc(ui: &mut Ui, bloc: &Bloc, images: &Path) {
         Bloc::Paragraphe(ligne) => afficher_ligne(ui, ligne, TAILLE_TEXTE, false, images),
         Bloc::Code(code) => {
             Frame::new()
-                .fill(ui.visuals().faint_bg_color)
+                .fill(ui.visuals().text_edit_bg_color())
                 .corner_radius(6)
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
@@ -413,12 +413,21 @@ fn chemin_image(source: &str, images: &Path) -> Option<PathBuf> {
     interne.then(|| images.join(relatif)).filter(|chemin| chemin.is_file())
 }
 
+/// Adresse sous laquelle egui charge un fichier. Un chemin Windows a besoin
+/// d'une barre de plus (`file:///C:\…`), sauf sur un partage réseau.
+fn uri_fichier(chemin: &str) -> String {
+    match chemin.strip_prefix(r"\\") {
+        Some(partage) => format!("file://{partage}"),
+        None if chemin.starts_with('/') => format!("file://{chemin}"),
+        None => format!("file:///{chemin}"),
+    }
+}
+
 fn afficher_image(ui: &mut Ui, source: &str, description: &str, images: &Path) {
     match chemin_image(source, images) {
         Some(chemin) => {
-            let uri = format!("file://{}", chemin.display());
             ui.add(
-                egui::Image::from_uri(uri)
+                egui::Image::from_uri(uri_fichier(&chemin.display().to_string()))
                     .alt_text(description)
                     .fit_to_original_size(1.0)
                     .max_width(ui.available_width()),
@@ -640,6 +649,13 @@ mod tests {
         assert!(chemin_image("../secret.png", &images).is_none());
         assert!(chemin_image("absente.png", &images).is_none());
         assert!(chemin_image("https://x.fr/a.png", &images).is_none());
+    }
+
+    #[test]
+    fn adresses_des_images() {
+        assert_eq!(uri_fichier("/home/a.png"), "file:///home/a.png");
+        assert_eq!(uri_fichier(r"C:\wiki\a.png"), r"file:///C:\wiki\a.png");
+        assert_eq!(uri_fichier(r"\\nas\wiki\a.png"), r"file://nas\wiki\a.png");
     }
 
     #[test]
