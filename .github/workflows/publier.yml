@@ -1,0 +1,41 @@
+# Se lance à la main : onglet Actions > Publier une version > Run workflow.
+name: Publier une version
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compiler:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/windows.yml
+
+  publier:
+    needs: compiler
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wiki-forum
+      - name: Créer la release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          zip "wiki-forum-v$version.zip" wiki-forum.exe
+          cat > notes.md <<'FIN'
+          Pour Windows 11, rien à installer.
+
+          1. Téléchargez `wiki-forum.exe` ci-dessous. Le fichier `.zip` contient le même exécutable, au cas où le navigateur bloquerait le `.exe`.
+          2. Placez-le dans un dossier où vous pouvez écrire (Documents, clé USB…), puis lancez-le.
+
+          Vos pages sont enregistrées dans le dossier `donnees`, créé à côté de l'exécutable. Pour mettre à jour l'application, remplacez seulement l'exécutable.
+          FIN
+          # Échoue si cette version existe déjà, sans rien remplacer.
+          gh release create "v$version" wiki-forum.exe "wiki-forum-v$version.zip" \
+            --target "$GITHUB_SHA" --title "Wiki v$version" --notes-file notes.md

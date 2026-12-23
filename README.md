@@ -38,6 +38,14 @@ cargo build --release
 
 L'exécutable se trouve ensuite dans `target/release`.
 
+## Publier une version
+
+1. Changer `version` dans `Cargo.toml` si cette version a déjà été publiée.
+2. Dans l'onglet Actions de GitHub, ouvrir « Publier une version » et cliquer
+   sur « Run workflow ».
+
+Le workflow lance les tests, compile l'exécutable et crée la release.
+
 ## Organisation du code
 
 | Fichier | Rôle |
