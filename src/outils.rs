@@ -1,4 +1,4 @@
-//! Barre d'outils de l'éditeur : boutons et mise en forme du texte sélectionné.
+//! Barres d'outils de l'éditeur : boutons et mise en forme du texte sélectionné.
 //!
 //! Les positions dans le texte sont en octets. Un outil déjà appliqué à la
 //! sélection est retiré.
@@ -9,8 +9,8 @@ use std::{
 };
 
 use eframe::egui::{
-    Align2, Button, Color32, Context, FontId, Id, IntoAtoms, Painter, Rect, Response, RichText,
-    Role, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2,
+    Align2, Area, Button, Color32, Context, FontId, Frame, Id, IntoAtoms, Order, Painter, Rangef,
+    Rect, Response, RichText, Role, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2,
     text::{CCursor, CCursorRange},
     text_edit::TextEditState,
     vec2,
@@ -559,11 +559,18 @@ pub fn appliquer_au_champ(
     CCursorRange::two(debut, fin)
 }
 
-/// Affiche les boutons et renvoie l'outil choisi.
+/// Sélectionne du texte dans un champ de saisie et le rend actif.
+pub fn selectionner(ctx: &Context, champ: Id, curseur: CCursorRange) {
+    let mut etat = TextEditState::load(ctx, champ).unwrap_or_default();
+    etat.cursor.set_char_range(Some(curseur));
+    etat.store(ctx, champ);
+    ctx.memory_mut(|m| m.request_focus(champ));
+}
+
+/// Affiche la barre au-dessus du texte et renvoie l'outil choisi.
 pub fn barre(ui: &mut Ui) -> Option<Outil> {
     let mut choisi = None;
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
         ui.menu_button("Titre…", |ui| {
             for (niveau, nom, taille) in
                 [(1, "Titre 1", 22.0), (2, "Titre 2", 18.5), (3, "Titre 3", 16.0)]
@@ -576,30 +583,99 @@ pub fn barre(ui: &mut Ui) -> Option<Outil> {
                 choisi = Some(Outil::Titre(0));
             }
         });
-        ui.spacing_mut().button_padding.x = 6.0;
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.separator();
+        let autre = boutons(
+            ui,
+            &[
+                &[Outil::Gras, Outil::Italique, Outil::Barre],
+                &[Outil::Puces, Outil::Numeros, Outil::Taches],
+                &[Outil::Citation, Outil::Code, Outil::Lien],
+                &[Outil::Tableau, Outil::Separateur],
+            ],
+        );
+        choisi = choisi.or(autre);
+    });
+    choisi
+}
 
-        let mut outil = |reponse: Response, outil| {
+/// Affiche une petite barre sous la ligne du curseur, ou au-dessus si cette
+/// ligne est trop bas dans la zone visible du texte. Renvoie l'outil choisi, et
+/// si la souris est sur la barre.
+pub fn barre_flottante(
+    ctx: &Context,
+    centre: f32,
+    ligne: Rangef,
+    visible: Rect,
+) -> (Option<Outil>, bool) {
+    const HAUTEUR: f32 = 44.0;
+    // Elle disparaît avec la ligne quand on fait défiler le texte.
+    if !visible.y_range().contains(ligne.center()) {
+        return (None, false);
+    }
+    let (place, pivot) = if ligne.max + HAUTEUR <= visible.bottom() {
+        (pos2(centre, ligne.max + 6.0), Align2::CENTER_TOP)
+    } else {
+        (pos2(centre, ligne.min - 6.0), Align2::CENTER_BOTTOM)
+    };
+    let mut limites = ctx.content_rect();
+    limites.min.x = visible.left();
+    let barre = Area::new(Id::unique("barre flottante"))
+        .order(Order::Foreground)
+        .fixed_pos(place)
+        .pivot(pivot)
+        .constrain_to(limites)
+        .show(ctx, |ui| {
+            Frame::popup(ui.style()).inner_margin(4).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    boutons(
+                        ui,
+                        &[
+                            &[Outil::Titre(1), Outil::Titre(2)],
+                            &[Outil::Gras, Outil::Italique, Outil::Barre],
+                            &[Outil::Puces, Outil::Numeros],
+                            &[Outil::Code, Outil::Lien],
+                        ],
+                    )
+                })
+            })
+        });
+    (barre.inner.inner.inner, barre.response.contains_pointer())
+}
+
+/// Affiche des groupes de boutons, séparés par un trait.
+fn boutons(ui: &mut Ui, groupes: &[&[Outil]]) -> Option<Outil> {
+    ui.spacing_mut().button_padding.x = 6.0;
+    let texte = |t: &str| RichText::new(t).size(15.0);
+    let mut choisi = None;
+    for (i, groupe) in groupes.iter().enumerate() {
+        if i > 0 {
+            ui.separator();
+        }
+        for &outil in *groupe {
+            let reponse = match outil {
+                Outil::Titre(niveau) => {
+                    let sigle = texte(&format!("T{niveau}")).family(gras());
+                    bouton(ui, &format!("Titre {niveau}"), sigle)
+                }
+                Outil::Gras => bouton(ui, "Gras", texte("G").family(gras())),
+                Outil::Italique => bouton(ui, "Italique", texte("I").italics()),
+                Outil::Barre => bouton(ui, "Barré", texte("ab").strikethrough()),
+                Outil::Puces => icone(ui, "Liste à puces", dessiner_puces),
+                Outil::Numeros => icone(ui, "Liste numérotée", dessiner_numeros),
+                Outil::Taches => icone(ui, "Liste de tâches", dessiner_taches),
+                Outil::Citation => icone(ui, "Citation", dessiner_citation),
+                Outil::Code => bouton(ui, "Code", RichText::new("</>").monospace().size(13.0)),
+                Outil::Lien => icone(ui, "Lien", dessiner_lien),
+                Outil::Tableau => icone(ui, "Tableau", dessiner_tableau),
+                Outil::Separateur => icone(ui, "Ligne de séparation", dessiner_separateur),
+            };
             if reponse.clicked() {
                 choisi = Some(outil);
             }
-        };
-        ui.separator();
-        let texte = |t: &str| RichText::new(t).size(15.0);
-        outil(bouton(ui, "Gras", texte("G").family(gras())), Outil::Gras);
-        outil(bouton(ui, "Italique", texte("I").italics()), Outil::Italique);
-        outil(bouton(ui, "Barré", texte("ab").strikethrough()), Outil::Barre);
-        ui.separator();
-        outil(icone(ui, "Liste à puces", dessiner_puces), Outil::Puces);
-        outil(icone(ui, "Liste numérotée", dessiner_numeros), Outil::Numeros);
-        outil(icone(ui, "Liste de tâches", dessiner_taches), Outil::Taches);
-        ui.separator();
-        outil(icone(ui, "Citation", dessiner_citation), Outil::Citation);
-        outil(bouton(ui, "Code", RichText::new("</>").monospace().size(13.0)), Outil::Code);
-        outil(icone(ui, "Lien", dessiner_lien), Outil::Lien);
-        ui.separator();
-        outil(icone(ui, "Tableau", dessiner_tableau), Outil::Tableau);
-        outil(icone(ui, "Ligne de séparation", dessiner_separateur), Outil::Separateur);
-    });
+        }
+    }
     choisi
 }
 

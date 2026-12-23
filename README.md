@@ -33,6 +33,9 @@ lien, tableau et ligne de séparation. Un bouton s'applique au texte sélectionn
 au mot où se trouve le curseur, ou insère un exemple à remplacer. Cliquer une
 seconde fois retire la mise en forme, et Ctrl+Z annule.
 
+Quand on sélectionne du texte à la souris, une petite barre avec les boutons les
+plus utiles s'affiche aussi sous le curseur.
+
 ## Exporter et importer
 
 Le bouton « Paramètres », en haut à droite, ouvre une fenêtre avec un menu
@@ -81,7 +84,7 @@ crée la release avec un `.zip` qui contient seulement cet exécutable.
 | `src/base/echange.rs` | Export et import dans un fichier |
 | `src/markdown.rs` | Analyse et affichage du Markdown |
 | `src/application.rs` | Interface |
-| `src/outils.rs` | Barre d'outils Markdown de l'éditeur |
+| `src/outils.rs` | Barres d'outils Markdown de l'éditeur |
 | `src/apparence.rs` | Polices et couleurs |
 | `src/texte.rs` | Comparaison sans casse ni accents |
 
