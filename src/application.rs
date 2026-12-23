@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{
-    self, Align, Button, CentralPanel, Context, CursorIcon, Frame, Id, Key, KeyboardShortcut,
-    Label, Layout, Margin, Modal, Modifiers, Panel, RichText, ScrollArea, Sense, TextEdit, Ui,
-    UiBuilder, ViewportCommand,
+    self, Align, Button, CentralPanel, ComboBox, Context, CursorIcon, Frame, Id, Key,
+    KeyboardShortcut, Label, Layout, Margin, Modal, Modifiers, Panel, RichText, ScrollArea, Sense,
+    TextEdit, Ui, UiBuilder, ViewportCommand,
 };
 
 use crate::{
@@ -114,6 +114,7 @@ enum Action {
 }
 
 enum Dialogue {
+    Parametres,
     Abandonner(Action),
     Supprimer {
         id: i64,
@@ -328,7 +329,7 @@ impl Application {
             // Pendant l'édition, la recherche passe par la confirmation : le
             // texte tapé n'est retenu que si l'éditeur n'a rien à perdre.
             let mut texte = self.filtre.texte.clone();
-            let largeur = (ui.available_width() - 270.0).clamp(160.0, 520.0);
+            let largeur = (ui.available_width() - 332.0).clamp(160.0, 520.0);
             let champ = ui.add(
                 TextEdit::singleline(&mut texte)
                     .id(Id::unique("recherche"))
@@ -353,14 +354,9 @@ impl Application {
                 if bouton.clicked() || ui.input_mut(|i| i.consume_shortcut(&NOUVELLE)) {
                     actions.push(Action::Creer);
                 }
-                ui.menu_button("Base", |ui| {
-                    if ui.button("Exporter la base…").clicked() {
-                        actions.push(Action::Exporter);
-                    }
-                    if ui.button("Importer une base…").clicked() {
-                        actions.push(Action::Importer);
-                    }
-                });
+                if ui.button("Paramètres").clicked() {
+                    self.dialogue = Some(Dialogue::Parametres);
+                }
             });
         });
     }
@@ -636,6 +632,8 @@ impl Application {
     fn afficher_dialogue(&mut self, ctx: &Context, fenetre: &eframe::Frame) {
         enum Choix {
             Rester,
+            /// Exécuter, après confirmation si une page modifiée serait perdue.
+            Demander(Action),
             Executer(Action),
             EnregistrerPuis(Action),
             Importer(Mode),
@@ -647,6 +645,39 @@ impl Application {
         let modal = Modal::new(Id::unique("dialogue")).frame(cadre).show(ctx, |ui| {
             ui.set_width(440.0);
             match dialogue {
+                Dialogue::Parametres => {
+                    ui.label(RichText::new("Paramètres").family(gras()).size(18.0));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Base de données");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let fenetre_parametres = ui.layer_id();
+                            ComboBox::from_id_salt("base")
+                                .selected_text("Importer ou exporter")
+                                .width(200.0)
+                                .show_ui(ui, |ui| {
+                                    // Sinon, un clic très bref peut ouvrir le
+                                    // menu derrière la fenêtre.
+                                    ui.ctx().set_sublayer(fenetre_parametres, ui.layer_id());
+                                    if ui.selectable_label(false, "Importer…").clicked() {
+                                        choix = Some(Choix::Demander(Action::Importer));
+                                    }
+                                    if ui.selectable_label(false, "Exporter…").clicked() {
+                                        choix = Some(Choix::Demander(Action::Exporter));
+                                    }
+                                });
+                        });
+                    });
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Fermer").clicked() {
+                                choix = Some(Choix::Rester);
+                            }
+                        });
+                    });
+                }
                 Dialogue::Abandonner(action) => {
                     ui.label(
                         RichText::new("Enregistrer les modifications ?").family(gras()).size(18.0),
@@ -751,6 +782,16 @@ impl Application {
         let dialogue = self.dialogue.take();
         match choix {
             Choix::Rester => {}
+            Choix::Demander(action) => {
+                // Annuler le choix du fichier ramène aux paramètres. Une erreur
+                // s'affiche dans la fenêtre principale, donc sans eux.
+                self.dialogue = dialogue;
+                self.erreur = None;
+                self.demander(action, ctx, fenetre);
+                if self.erreur.is_some() {
+                    self.dialogue = None;
+                }
+            }
             Choix::Executer(action) => self.executer(action, ctx, fenetre),
             Choix::EnregistrerPuis(action) => {
                 if self.enregistrer() {
