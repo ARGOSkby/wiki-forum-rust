@@ -6,7 +6,13 @@
 //! refuserait, ses comparaisons ignorant par défaut la casse et les accents.
 //! `contenu_cle` ne sert qu'à la recherche locale et n'a pas à être exportée.
 
-use std::{fmt, path::Path, time::Duration};
+pub mod echange;
+
+use std::{
+    fmt, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
@@ -59,6 +65,11 @@ pub enum Erreur {
     NomTropLong(String),
     PageIntrouvable,
     VersionTropRecente,
+    /// Le fichier à importer n'est pas une base du wiki, ou il est abîmé.
+    FichierInvalide,
+    /// L'export écraserait la base en cours d'utilisation.
+    FichierDuWiki,
+    Fichier(PathBuf, io::Error),
     Sqlite(rusqlite::Error),
 }
 
@@ -76,6 +87,18 @@ impl fmt::Display for Erreur {
             Self::PageIntrouvable => write!(f, "Cette page n'existe plus."),
             Self::VersionTropRecente => {
                 write!(f, "Cette base a été créée par une version plus récente de l'application.")
+            }
+            Self::FichierInvalide => {
+                write!(f, "Ce fichier n'est pas une base du wiki, ou il est abîmé.")
+            }
+            Self::FichierDuWiki => {
+                write!(
+                    f,
+                    "Ce fichier est la base que l'application utilise. Choisissez-en un autre."
+                )
+            }
+            Self::Fichier(chemin, e) => {
+                write!(f, "Impossible de lire ou d'écrire {} : {e}", chemin.display())
             }
             Self::Sqlite(e) => write!(f, "Erreur de la base de données : {e}"),
         }
@@ -177,13 +200,7 @@ impl Base {
 
     /// Crée la page si `id` vaut `None`, la modifie sinon. Renvoie son id.
     pub fn enregistrer(&mut self, id: Option<i64>, saisie: &Saisie) -> Resultat<i64> {
-        let titre = nettoyer(&saisie.titre);
-        let cle = plier(&titre);
-        if cle.is_empty() {
-            return Err(Erreur::TitreVide);
-        }
-        verifier_longueur(&titre)?;
-
+        let (titre, cle) = titre_et_cle(&saisie.titre)?;
         let tx = self.connexion.transaction()?;
         let homonyme: Option<String> = tx
             .query_row(
@@ -225,17 +242,7 @@ impl Base {
             }
         };
 
-        if let Some(categorie) = etiquette(&tx, "categories", &saisie.categorie)? {
-            tx.execute("UPDATE pages SET categorie_id = ?1 WHERE id = ?2", [categorie, id])?;
-        }
-        for tag in &saisie.tags {
-            if let Some(tag) = etiquette(&tx, "tags", tag)? {
-                tx.execute(
-                    "INSERT OR IGNORE INTO page_tags (page_id, tag_id) VALUES (?1, ?2)",
-                    [id, tag],
-                )?;
-            }
-        }
+        rattacher(&tx, id, &saisie.categorie, saisie.tags.iter().map(String::as_str))?;
         tx.commit()?;
         Ok(id)
     }
@@ -249,28 +256,7 @@ impl Base {
     }
 
     pub fn lire(&self, id: i64) -> Resultat<Page> {
-        let page = self
-            .connexion
-            .query_row(
-                "SELECT p.titre, p.contenu, c.id, c.nom, p.cree_le, p.modifie_le
-                 FROM pages p LEFT JOIN categories c ON c.id = p.categorie_id
-                 WHERE p.id = ?1",
-                [id],
-                |l| {
-                    Ok(Page {
-                        id,
-                        titre: l.get(0)?,
-                        contenu: l.get(1)?,
-                        categorie: categorie(l, 2)?,
-                        tags: Vec::new(),
-                        cree_le: date(l.get(4)?),
-                        modifie_le: date(l.get(5)?),
-                    })
-                },
-            )
-            .optional()?
-            .ok_or(Erreur::PageIntrouvable)?;
-        Ok(Page { tags: self.tags_de(id)?, ..page })
+        lire_page(&self.connexion, id)
     }
 
     /// Pages correspondant au filtre. Chaque mot cherché doit figurer dans le
@@ -324,7 +310,7 @@ impl Base {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         for apercu in &mut apercus {
-            apercu.tags = self.tags_de(apercu.id)?;
+            apercu.tags = tags_de(&self.connexion, apercu.id)?;
         }
         Ok(apercus)
     }
@@ -360,16 +346,50 @@ impl Base {
             .query_map([], |l| Ok((Etiquette { id: l.get(0)?, nom: l.get(1)? }, l.get(2)?)))?;
         Ok(lignes.collect::<Result<_, _>>()?)
     }
+}
 
-    fn tags_de(&self, page: i64) -> Resultat<Vec<Etiquette>> {
-        let mut requete = self.connexion.prepare_cached(
-            "SELECT t.id, t.nom FROM tags t JOIN page_tags pt ON pt.tag_id = t.id
-             WHERE pt.page_id = ?1 ORDER BY t.cle",
-        )?;
-        let lignes =
-            requete.query_map([page], |l| Ok(Etiquette { id: l.get(0)?, nom: l.get(1)? }))?;
-        Ok(lignes.collect::<Result<_, _>>()?)
+fn lire_page(connexion: &Connection, id: i64) -> Resultat<Page> {
+    let page = connexion
+        .query_row(
+            "SELECT p.titre, p.contenu, c.id, c.nom, p.cree_le, p.modifie_le
+             FROM pages p LEFT JOIN categories c ON c.id = p.categorie_id
+             WHERE p.id = ?1",
+            [id],
+            |l| {
+                Ok(Page {
+                    id,
+                    titre: l.get(0)?,
+                    contenu: l.get(1)?,
+                    categorie: categorie(l, 2)?,
+                    tags: Vec::new(),
+                    cree_le: date(l.get(4)?),
+                    modifie_le: date(l.get(5)?),
+                })
+            },
+        )
+        .optional()?
+        .ok_or(Erreur::PageIntrouvable)?;
+    Ok(Page { tags: tags_de(connexion, id)?, ..page })
+}
+
+fn tags_de(connexion: &Connection, page: i64) -> Resultat<Vec<Etiquette>> {
+    let mut requete = connexion.prepare_cached(
+        "SELECT t.id, t.nom FROM tags t JOIN page_tags pt ON pt.tag_id = t.id
+         WHERE pt.page_id = ?1 ORDER BY t.cle",
+    )?;
+    let lignes = requete.query_map([page], |l| Ok(Etiquette { id: l.get(0)?, nom: l.get(1)? }))?;
+    Ok(lignes.collect::<Result<_, _>>()?)
+}
+
+/// Titre tel qu'il sera enregistré, et sa clé.
+fn titre_et_cle(titre: &str) -> Resultat<(String, String)> {
+    let titre = nettoyer(titre);
+    let cle = plier(&titre);
+    if cle.is_empty() {
+        return Err(Erreur::TitreVide);
     }
+    verifier_longueur(&titre)?;
+    Ok((titre, cle))
 }
 
 fn verifier_longueur(nom: &str) -> Resultat<()> {
@@ -396,6 +416,27 @@ fn etiquette(tx: &Transaction, table: &str, nom: &str) -> Resultat<Option<i64>> 
     }
     tx.execute(&format!("INSERT INTO {table} (nom, cle) VALUES (?1, ?2)"), [&nom, &cle])?;
     Ok(Some(tx.last_insert_rowid()))
+}
+
+/// Donne sa catégorie et ses tags à une page qui n'en a pas encore.
+fn rattacher<'a>(
+    tx: &Transaction,
+    page: i64,
+    categorie: &str,
+    tags: impl IntoIterator<Item = &'a str>,
+) -> Resultat<()> {
+    if let Some(categorie) = etiquette(tx, "categories", categorie)? {
+        tx.execute("UPDATE pages SET categorie_id = ?1 WHERE id = ?2", [categorie, page])?;
+    }
+    for tag in tags {
+        if let Some(tag) = etiquette(tx, "tags", tag)? {
+            tx.execute(
+                "INSERT OR IGNORE INTO page_tags (page_id, tag_id) VALUES (?1, ?2)",
+                [page, tag],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn supprimer_etiquettes_inutilisees(tx: &Transaction) -> rusqlite::Result<()> {

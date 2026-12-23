@@ -1,6 +1,6 @@
 //! Interface de l'application.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{
@@ -13,6 +13,7 @@ use crate::{
     apparence::gras,
     base::{
         Apercu, Base, Etiquette, Filtre, FiltreCategorie, LIMITE_RESULTATS, Page, Resultat, Saisie,
+        echange::{self, Bilan, Import, Mode},
     },
     markdown::Document,
     texte::{nettoyer, plier},
@@ -106,17 +107,30 @@ enum Action {
     Creer,
     Modifier(i64),
     Supprimer(i64),
+    Exporter,
+    /// Choisir un fichier, puis demander confirmation avant de l'importer.
+    Importer,
     Quitter,
 }
 
 enum Dialogue {
     Abandonner(Action),
-    Supprimer { id: i64, titre: String },
+    Supprimer {
+        id: i64,
+        titre: String,
+    },
+    Importer(Box<Import>),
+    /// Compte rendu d'une opération réussie.
+    Information {
+        titre: &'static str,
+        lignes: Vec<String>,
+    },
 }
 
 pub struct Application {
     base: Base,
     images: PathBuf,
+    sauvegardes: PathBuf,
     vue: Vue,
     filtre: Filtre,
     resultats: Vec<Apercu>,
@@ -130,10 +144,11 @@ pub struct Application {
 }
 
 impl Application {
-    pub fn new(base: Base, images: PathBuf) -> Self {
+    pub fn new(base: Base, donnees: &Path) -> Self {
         let mut application = Self {
             base,
-            images,
+            images: donnees.join("images"),
+            sauvegardes: donnees.join("sauvegardes"),
             vue: Vue::Liste,
             filtre: Filtre::default(),
             resultats: Vec::new(),
@@ -184,15 +199,15 @@ impl Application {
         matches!(&self.vue, Vue::Edition(editeur) if editeur.est_modifie())
     }
 
-    fn demander(&mut self, action: Action, ctx: &Context) {
+    fn demander(&mut self, action: Action, ctx: &Context, fenetre: &eframe::Frame) {
         if self.modifications_en_cours() {
             self.dialogue = Some(Dialogue::Abandonner(action));
         } else {
-            self.executer(action, ctx);
+            self.executer(action, ctx, fenetre);
         }
     }
 
-    fn executer(&mut self, action: Action, ctx: &Context) {
+    fn executer(&mut self, action: Action, ctx: &Context, fenetre: &eframe::Frame) {
         self.erreur = None;
         match action {
             Action::Lister(filtre) => {
@@ -224,6 +239,16 @@ impl Application {
                     self.actualiser();
                 }
             }
+            Action::Exporter => self.exporter(fenetre),
+            Action::Importer => {
+                let choix = choisir_fichier(fenetre).set_title("Importer une base").pick_file();
+                if let Some(fichier) = choix {
+                    let import = Import::preparer(&mut self.base, &fichier);
+                    if let Some(import) = self.retenir_erreur(import) {
+                        self.dialogue = Some(Dialogue::Importer(Box::new(import)));
+                    }
+                }
+            }
             Action::Quitter => {
                 self.fermeture_confirmee = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -236,6 +261,38 @@ impl Application {
         if let Some(page) = self.retenir_erreur(page) {
             let document = Document::analyser(&page.contenu);
             self.vue = Vue::Lecture(Box::new(Lecture { page, document }));
+        }
+    }
+
+    fn exporter(&mut self, fenetre: &eframe::Frame) {
+        let choix = choisir_fichier(fenetre)
+            .set_title("Exporter la base")
+            .set_file_name(Local::now().format("wiki %Y-%m-%d.db").to_string())
+            .save_file();
+        let Some(fichier) = choix else { return };
+        let resultat = echange::exporter(&self.base, &self.images, &fichier);
+        if let Some((pages, images)) = self.retenir_erreur(resultat) {
+            self.dialogue = Some(Dialogue::Information {
+                titre: "Export terminé",
+                lignes: vec![
+                    format!("Le fichier contient {}.", contenu_du_fichier(pages, images)),
+                    fichier.display().to_string(),
+                ],
+            });
+        }
+    }
+
+    fn importer(&mut self, import: &Import, mode: Mode, ctx: &Context) {
+        let resultat = import.appliquer(&mut self.base, &self.images, &self.sauvegardes, mode);
+        // Même après un échec, des images ont pu changer.
+        ctx.forget_all_images();
+        if let Some((bilan, sauvegarde)) = self.retenir_erreur(resultat) {
+            self.filtre = Filtre::default();
+            self.vue = Vue::Liste;
+            self.actualiser();
+            let mut lignes = decrire(&bilan, Temps::Passe);
+            lignes.push(format!("Votre ancien wiki est sauvegardé dans {}", sauvegarde.display()));
+            self.dialogue = Some(Dialogue::Information { titre: "Import terminé", lignes });
         }
     }
 
@@ -271,7 +328,7 @@ impl Application {
             // Pendant l'édition, la recherche passe par la confirmation : le
             // texte tapé n'est retenu que si l'éditeur n'a rien à perdre.
             let mut texte = self.filtre.texte.clone();
-            let largeur = (ui.available_width() - 190.0).clamp(160.0, 520.0);
+            let largeur = (ui.available_width() - 270.0).clamp(160.0, 520.0);
             let champ = ui.add(
                 TextEdit::singleline(&mut texte)
                     .id(Id::unique("recherche"))
@@ -296,6 +353,14 @@ impl Application {
                 if bouton.clicked() || ui.input_mut(|i| i.consume_shortcut(&NOUVELLE)) {
                     actions.push(Action::Creer);
                 }
+                ui.menu_button("Base", |ui| {
+                    if ui.button("Exporter la base…").clicked() {
+                        actions.push(Action::Exporter);
+                    }
+                    if ui.button("Importer une base…").clicked() {
+                        actions.push(Action::Importer);
+                    }
+                });
             });
         });
     }
@@ -355,6 +420,9 @@ impl Application {
                         ui.add_space(10.0);
                         if ui.add(bouton_principal(ui, "Créer une page")).clicked() {
                             actions.push(Action::Creer);
+                        }
+                        if ui.button("Importer une base…").clicked() {
+                            actions.push(Action::Importer);
                         }
                     });
                     return;
@@ -565,18 +633,19 @@ impl Application {
         }
     }
 
-    fn afficher_dialogue(&mut self, ctx: &Context) {
+    fn afficher_dialogue(&mut self, ctx: &Context, fenetre: &eframe::Frame) {
         enum Choix {
             Rester,
             Executer(Action),
             EnregistrerPuis(Action),
+            Importer(Mode),
         }
 
         let Some(dialogue) = &self.dialogue else { return };
         let mut choix = None;
         let cadre = Frame::popup(&ctx.global_style()).inner_margin(20);
         let modal = Modal::new(Id::unique("dialogue")).frame(cadre).show(ctx, |ui| {
-            ui.set_width(400.0);
+            ui.set_width(440.0);
             match dialogue {
                 Dialogue::Abandonner(action) => {
                     ui.label(
@@ -610,6 +679,68 @@ impl Application {
                         }
                     });
                 }
+                Dialogue::Importer(import) => {
+                    let titre = format!("Importer « {} » ?", import.nom);
+                    ui.label(RichText::new(titre).family(gras()).size(18.0));
+                    let contenu = contenu_du_fichier(import.pages() as u32, import.images);
+                    ui.label(format!("Le fichier contient {contenu}."));
+                    ui.add_space(8.0);
+                    // Dans un wiki vide, il n'y a rien à remplacer.
+                    let vide = self.total == 0;
+                    if !vide {
+                        ui.label(RichText::new("Ajouter à mon wiki").family(gras()));
+                    }
+                    for ligne in decrire(&import.ajout, Temps::Futur) {
+                        ui.label(ligne);
+                    }
+                    if !vide {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Tout remplacer").family(gras()));
+                        ui.label(match self.total {
+                            1 => "Votre page sera supprimée, puis remplacée par celles du \
+                                  fichier."
+                                .to_owned(),
+                            n => format!(
+                                "Vos {n} pages seront supprimées, puis remplacées par celles \
+                                 du fichier."
+                            ),
+                        });
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "Dans les deux cas, votre wiki actuel est d'abord sauvegardé \
+                                 dans le dossier « donnees/sauvegardes ».",
+                            )
+                            .weak(),
+                        );
+                    }
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let ajouter = if vide { "Importer" } else { "Ajouter à mon wiki" };
+                        if ui.add(bouton_principal(ui, ajouter)).clicked() {
+                            choix = Some(Choix::Importer(Mode::Ajouter));
+                        }
+                        let rouge = ui.visuals().error_fg_color;
+                        if !vide
+                            && ui.button(RichText::new("Tout remplacer").color(rouge)).clicked()
+                        {
+                            choix = Some(Choix::Importer(Mode::Remplacer));
+                        }
+                        if ui.button("Annuler").clicked() {
+                            choix = Some(Choix::Rester);
+                        }
+                    });
+                }
+                Dialogue::Information { titre, lignes } => {
+                    ui.label(RichText::new(*titre).family(gras()).size(18.0));
+                    for ligne in lignes {
+                        ui.add(Label::new(ligne).wrap());
+                    }
+                    ui.add_space(12.0);
+                    if ui.add(bouton_principal(ui, "OK")).clicked() {
+                        choix = Some(Choix::Rester);
+                    }
+                }
             }
         });
         if modal.should_close() && choix.is_none() {
@@ -617,13 +748,18 @@ impl Application {
         }
 
         let Some(choix) = choix else { return };
-        self.dialogue = None;
+        let dialogue = self.dialogue.take();
         match choix {
             Choix::Rester => {}
-            Choix::Executer(action) => self.executer(action, ctx),
+            Choix::Executer(action) => self.executer(action, ctx, fenetre),
             Choix::EnregistrerPuis(action) => {
                 if self.enregistrer() {
-                    self.executer(action, ctx);
+                    self.executer(action, ctx, fenetre);
+                }
+            }
+            Choix::Importer(mode) => {
+                if let Some(Dialogue::Importer(import)) = dialogue {
+                    self.importer(&import, mode, ctx);
                 }
             }
         }
@@ -631,7 +767,7 @@ impl Application {
 }
 
 impl eframe::App for Application {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, fenetre: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut actions = Vec::new();
 
@@ -683,10 +819,101 @@ impl eframe::App for Application {
                 }
             });
 
-        self.afficher_dialogue(&ctx);
+        self.afficher_dialogue(&ctx, fenetre);
         if !bloque && let Some(action) = actions.into_iter().next() {
-            self.demander(action, &ctx);
+            self.demander(action, &ctx, fenetre);
         }
+    }
+}
+
+// ------------------------------------------------------- Export et import
+
+/// Fenêtre de Windows pour choisir un fichier de base, bloquant l'application
+/// tant qu'elle est ouverte.
+fn choisir_fichier(fenetre: &eframe::Frame) -> rfd::FileDialog {
+    rfd::FileDialog::new().set_parent(fenetre).add_filter("Base du wiki", &["db"])
+}
+
+fn accorder(nombre: usize, un: &str, plusieurs: &str) -> String {
+    if nombre < 2 { format!("{nombre} {un}") } else { format!("{nombre} {plusieurs}") }
+}
+
+fn contenu_du_fichier(pages: u32, images: u32) -> String {
+    let pages = accorder(pages as usize, "page", "pages");
+    match images {
+        0 => pages,
+        n => format!("{pages} et {}", accorder(n as usize, "image", "images")),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Temps {
+    Futur,
+    Passe,
+}
+
+/// Résume un import, avant ou après l'avoir fait.
+fn decrire(bilan: &Bilan, temps: Temps) -> Vec<String> {
+    let passe = temps == Temps::Passe;
+    let mut lignes = Vec::new();
+    if bilan.nouvelles > 0 || (bilan.identiques == 0 && bilan.renommees.is_empty()) {
+        lignes.push(if passe {
+            accorder(bilan.nouvelles, "page ajoutée.", "pages ajoutées.")
+        } else {
+            accorder(bilan.nouvelles, "page sera ajoutée.", "pages seront ajoutées.")
+        });
+    }
+    if bilan.identiques > 0 {
+        lignes.push(accorder(
+            bilan.identiques,
+            "page identique est déjà dans votre wiki.",
+            "pages identiques sont déjà dans votre wiki.",
+        ));
+    }
+    let noms = enumerer(&bilan.renommees);
+    match (bilan.renommees.len(), passe) {
+        (0, _) => {}
+        (1, passe) => lignes.push(format!(
+            "1 page a le même titre qu'une des vôtres, mais un contenu différent. Elle {} sous le \
+             nom {noms}.",
+            if passe { "a été ajoutée" } else { "sera ajoutée" }
+        )),
+        (n, passe) => lignes.push(format!(
+            "{n} pages ont le même titre qu'une des vôtres, mais un contenu différent. Elles {} \
+             sous les noms {noms}.",
+            if passe { "ont été ajoutées" } else { "seront ajoutées" }
+        )),
+    }
+    let noms = enumerer(&bilan.images_renommees);
+    match bilan.images_renommees.len() {
+        0 => {}
+        1 => lignes.push(format!(
+            "1 image a le même nom qu'une des vôtres. Elle a été ajoutée sous le nom {noms}. Pour \
+             l'afficher dans les pages importées, corrigez-y son nom."
+        )),
+        n => lignes.push(format!(
+            "{n} images ont le même nom qu'une des vôtres. Elles ont été ajoutées sous les noms \
+             {noms}. Pour les afficher dans les pages importées, corrigez-y leur nom."
+        )),
+    }
+    if bilan.images_ignorees > 0 {
+        lignes.push(accorder(
+            bilan.images_ignorees,
+            "image ignorée, car son nom ou son format n'est pas accepté.",
+            "images ignorées, car leur nom ou leur format n'est pas accepté.",
+        ));
+    }
+    lignes
+}
+
+/// Les premiers noms, pour qu'une longue liste tienne dans un dialogue.
+fn enumerer(noms: &[String]) -> String {
+    const MAX: usize = 5;
+    let debut: Vec<String> = noms.iter().take(MAX).map(|nom| format!("« {nom} »")).collect();
+    let debut = debut.join(", ");
+    match noms.len().saturating_sub(MAX) {
+        0 => debut,
+        reste => format!("{debut} et {}", accorder(reste, "autre", "autres")),
     }
 }
 
@@ -796,4 +1023,25 @@ fn carte(ui: &mut Ui, apercu: &Apercu, actions: &mut Vec<Action>) {
 
 fn date_locale(date: DateTime<Utc>) -> String {
     date.with_timezone(&Local).format("%d/%m/%Y à %H:%M").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn description_d_un_import() {
+        assert_eq!(decrire(&Bilan::default(), Temps::Futur), ["0 page sera ajoutée."]);
+        assert_eq!(
+            decrire(&Bilan { identiques: 2, ..Default::default() }, Temps::Futur),
+            ["2 pages identiques sont déjà dans votre wiki."]
+        );
+        let noms: Vec<String> = ('A'..='G').map(|c| c.to_string()).collect();
+        let bilan = Bilan { nouvelles: 1, renommees: noms, ..Default::default() };
+        let lignes = decrire(&bilan, Temps::Passe);
+        assert_eq!(lignes[0], "1 page ajoutée.");
+        assert!(lignes[1].ends_with(
+            "Elles ont été ajoutées sous les noms « A », « B », « C », « D », « E » et 2 autres."
+        ));
+    }
 }
