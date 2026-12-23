@@ -1,0 +1,568 @@
+//! Stockage des pages dans un fichier SQLite.
+//!
+//! Le schéma se limite à des types et contraintes qui existent aussi dans
+//! MySQL, pour permettre un export ultérieur. Les colonnes `cle` contiennent le
+//! nom sans casse ni accents : leur unicité évite les doublons que MySQL
+//! refuserait, ses comparaisons ignorant par défaut la casse et les accents.
+//! `contenu_cle` ne sert qu'à la recherche locale et n'a pas à être exportée.
+
+use std::{fmt, path::Path, time::Duration};
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
+
+use crate::{
+    markdown,
+    texte::{extrait, nettoyer, plier},
+};
+
+const VERSION_SCHEMA: i64 = 1;
+const SCHEMA: &str = "
+CREATE TABLE categories (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    nom  VARCHAR(200) NOT NULL,
+    cle  VARCHAR(255) NOT NULL UNIQUE
+);
+CREATE TABLE tags (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    nom  VARCHAR(200) NOT NULL,
+    cle  VARCHAR(255) NOT NULL UNIQUE
+);
+CREATE TABLE pages (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    titre        VARCHAR(200) NOT NULL,
+    cle          VARCHAR(255) NOT NULL UNIQUE,
+    contenu      TEXT NOT NULL,
+    contenu_cle  TEXT NOT NULL,
+    categorie_id INTEGER REFERENCES categories(id),
+    cree_le      BIGINT NOT NULL, -- secondes Unix, UTC
+    modifie_le   BIGINT NOT NULL
+);
+CREATE INDEX pages_categorie ON pages(categorie_id);
+CREATE INDEX pages_modifie ON pages(modifie_le);
+CREATE TABLE page_tags (
+    page_id INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+    tag_id  INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (page_id, tag_id)
+);
+CREATE INDEX page_tags_tag ON page_tags(tag_id);
+";
+
+pub const LONGUEUR_MAX_NOM: usize = 200;
+pub const LIMITE_RESULTATS: usize = 200;
+const LONGUEUR_EXTRAIT: usize = 180;
+
+#[derive(Debug)]
+pub enum Erreur {
+    TitreVide,
+    TitreDejaPris(String),
+    NomTropLong(String),
+    PageIntrouvable,
+    VersionTropRecente,
+    Sqlite(rusqlite::Error),
+}
+
+impl fmt::Display for Erreur {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TitreVide => write!(f, "Donnez un titre à la page."),
+            Self::TitreDejaPris(titre) => {
+                write!(f, "Une page s'appelle déjà « {titre} ». Choisissez un autre titre.")
+            }
+            Self::NomTropLong(nom) => {
+                let debut: String = nom.chars().take(40).collect();
+                write!(f, "« {debut}… » est trop long ({LONGUEUR_MAX_NOM} caractères au maximum).")
+            }
+            Self::PageIntrouvable => write!(f, "Cette page n'existe plus."),
+            Self::VersionTropRecente => {
+                write!(f, "Cette base a été créée par une version plus récente de l'application.")
+            }
+            Self::Sqlite(e) => write!(f, "Erreur de la base de données : {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Erreur {}
+
+impl From<rusqlite::Error> for Erreur {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e)
+    }
+}
+
+pub type Resultat<T> = Result<T, Erreur>;
+
+/// Ce que l'utilisateur saisit dans l'éditeur.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Saisie {
+    pub titre: String,
+    pub contenu: String,
+    /// Vide si la page n'a pas de catégorie.
+    pub categorie: String,
+    pub tags: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Page {
+    pub id: i64,
+    pub titre: String,
+    pub contenu: String,
+    pub categorie: Option<Etiquette>,
+    pub tags: Vec<Etiquette>,
+    pub cree_le: DateTime<Utc>,
+    pub modifie_le: DateTime<Utc>,
+}
+
+/// Une page dans une liste de résultats.
+#[derive(Clone, Debug)]
+pub struct Apercu {
+    pub id: i64,
+    pub titre: String,
+    pub categorie: Option<Etiquette>,
+    pub tags: Vec<Etiquette>,
+    pub modifie_le: DateTime<Utc>,
+    pub extrait: String,
+}
+
+/// Une catégorie ou un tag.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Etiquette {
+    pub id: i64,
+    pub nom: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum FiltreCategorie {
+    #[default]
+    Toutes,
+    Sans,
+    Une(i64),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Filtre {
+    pub texte: String,
+    pub categorie: FiltreCategorie,
+    /// La page doit porter tous ces tags.
+    pub tags: Vec<i64>,
+}
+
+pub struct Base {
+    connexion: Connection,
+}
+
+impl Base {
+    pub fn ouvrir(chemin: &Path) -> Resultat<Self> {
+        Self::initialiser(Connection::open(chemin)?)
+    }
+
+    fn initialiser(mut connexion: Connection) -> Resultat<Self> {
+        connexion.busy_timeout(Duration::from_secs(5))?;
+        connexion.pragma_update(None, "foreign_keys", true)?;
+        // Prend le verrou d'écriture avant de lire la version : deux fenêtres
+        // ouvertes en même temps ne créeront pas le schéma deux fois.
+        let tx = connexion.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |l| l.get(0))?;
+        match version {
+            0 => {
+                tx.execute_batch(SCHEMA)?;
+                tx.pragma_update(None, "user_version", VERSION_SCHEMA)?;
+            }
+            VERSION_SCHEMA => {}
+            _ => return Err(Erreur::VersionTropRecente),
+        }
+        tx.commit()?;
+        Ok(Self { connexion })
+    }
+
+    /// Crée la page si `id` vaut `None`, la modifie sinon. Renvoie son id.
+    pub fn enregistrer(&mut self, id: Option<i64>, saisie: &Saisie) -> Resultat<i64> {
+        let titre = nettoyer(&saisie.titre);
+        let cle = plier(&titre);
+        if cle.is_empty() {
+            return Err(Erreur::TitreVide);
+        }
+        verifier_longueur(&titre)?;
+
+        let tx = self.connexion.transaction()?;
+        let homonyme: Option<String> = tx
+            .query_row(
+                "SELECT titre FROM pages WHERE cle = ?1 AND id IS NOT ?2",
+                params![cle, id],
+                |l| l.get(0),
+            )
+            .optional()?;
+        if let Some(homonyme) = homonyme {
+            return Err(Erreur::TitreDejaPris(homonyme));
+        }
+
+        let maintenant = Utc::now().timestamp();
+        let contenu_cle = plier(&saisie.contenu);
+        let id = match id {
+            None => {
+                tx.execute(
+                    "INSERT INTO pages (titre, cle, contenu, contenu_cle, cree_le, modifie_le)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                    params![titre, cle, saisie.contenu, contenu_cle, maintenant],
+                )?;
+                tx.last_insert_rowid()
+            }
+            Some(id) => {
+                let modifiees = tx.execute(
+                    "UPDATE pages SET titre = ?1, cle = ?2, contenu = ?3, contenu_cle = ?4,
+                                      categorie_id = NULL, modifie_le = ?5
+                     WHERE id = ?6",
+                    params![titre, cle, saisie.contenu, contenu_cle, maintenant, id],
+                )?;
+                if modifiees == 0 {
+                    return Err(Erreur::PageIntrouvable);
+                }
+                tx.execute("DELETE FROM page_tags WHERE page_id = ?1", [id])?;
+                // Avant de rattacher les étiquettes : la seule page d'une
+                // catégorie peut ainsi en corriger la casse ou les accents.
+                supprimer_etiquettes_inutilisees(&tx)?;
+                id
+            }
+        };
+
+        if let Some(categorie) = etiquette(&tx, "categories", &saisie.categorie)? {
+            tx.execute("UPDATE pages SET categorie_id = ?1 WHERE id = ?2", [categorie, id])?;
+        }
+        for tag in &saisie.tags {
+            if let Some(tag) = etiquette(&tx, "tags", tag)? {
+                tx.execute(
+                    "INSERT OR IGNORE INTO page_tags (page_id, tag_id) VALUES (?1, ?2)",
+                    [id, tag],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn supprimer(&mut self, id: i64) -> Resultat<()> {
+        let tx = self.connexion.transaction()?;
+        tx.execute("DELETE FROM pages WHERE id = ?1", [id])?;
+        supprimer_etiquettes_inutilisees(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn lire(&self, id: i64) -> Resultat<Page> {
+        let page = self
+            .connexion
+            .query_row(
+                "SELECT p.titre, p.contenu, c.id, c.nom, p.cree_le, p.modifie_le
+                 FROM pages p LEFT JOIN categories c ON c.id = p.categorie_id
+                 WHERE p.id = ?1",
+                [id],
+                |l| {
+                    Ok(Page {
+                        id,
+                        titre: l.get(0)?,
+                        contenu: l.get(1)?,
+                        categorie: categorie(l, 2)?,
+                        tags: Vec::new(),
+                        cree_le: date(l.get(4)?),
+                        modifie_le: date(l.get(5)?),
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(Erreur::PageIntrouvable)?;
+        Ok(Page { tags: self.tags_de(id)?, ..page })
+    }
+
+    /// Pages correspondant au filtre. Chaque mot cherché doit figurer dans le
+    /// titre, le contenu, la catégorie ou un tag. Les pages dont le titre
+    /// contient le plus de mots viennent d'abord, puis les plus récentes.
+    pub fn rechercher(&self, filtre: &Filtre) -> Resultat<Vec<Apercu>> {
+        let mots: Vec<String> =
+            plier(&filtre.texte).split_whitespace().take(16).map(str::to_owned).collect();
+
+        let mut conditions = vec!["1".to_owned()];
+        let mut score = Vec::new();
+        for n in 1..=mots.len() {
+            conditions.push(format!(
+                "(instr(p.cle, ?{n}) OR instr(p.contenu_cle, ?{n}) OR instr(c.cle, ?{n})
+                  OR EXISTS (SELECT 1 FROM page_tags pt JOIN tags t ON t.id = pt.tag_id
+                             WHERE pt.page_id = p.id AND instr(t.cle, ?{n})))"
+            ));
+            score.push(format!("(instr(p.cle, ?{n}) > 0)"));
+        }
+        match filtre.categorie {
+            FiltreCategorie::Toutes => {}
+            FiltreCategorie::Sans => conditions.push("p.categorie_id IS NULL".into()),
+            FiltreCategorie::Une(id) => conditions.push(format!("p.categorie_id = {id}")),
+        }
+        for tag in &filtre.tags {
+            conditions.push(format!(
+                "EXISTS (SELECT 1 FROM page_tags WHERE page_id = p.id AND tag_id = {tag})"
+            ));
+        }
+        let tri =
+            if score.is_empty() { String::new() } else { format!("{} DESC, ", score.join(" + ")) };
+        let sql = format!(
+            "SELECT p.id, p.titre, p.contenu, c.id, c.nom, p.modifie_le
+             FROM pages p LEFT JOIN categories c ON c.id = p.categorie_id
+             WHERE {} ORDER BY {tri}p.modifie_le DESC, p.id DESC LIMIT {LIMITE_RESULTATS}",
+            conditions.join(" AND "),
+        );
+
+        let mut requete = self.connexion.prepare(&sql)?;
+        let mut apercus = requete
+            .query_map(params_from_iter(&mots), |l| {
+                let contenu: String = l.get(2)?;
+                Ok(Apercu {
+                    id: l.get(0)?,
+                    titre: l.get(1)?,
+                    categorie: categorie(l, 3)?,
+                    tags: Vec::new(),
+                    modifie_le: date(l.get(5)?),
+                    extrait: extrait(&markdown::texte_brut(&contenu), &mots, LONGUEUR_EXTRAIT),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for apercu in &mut apercus {
+            apercu.tags = self.tags_de(apercu.id)?;
+        }
+        Ok(apercus)
+    }
+
+    /// Catégories existantes, avec leur nombre de pages.
+    pub fn categories(&self) -> Resultat<Vec<(Etiquette, u32)>> {
+        self.etiquettes(
+            "SELECT c.id, c.nom, COUNT(*) FROM categories c JOIN pages p ON p.categorie_id = c.id
+             GROUP BY c.id ORDER BY c.cle",
+        )
+    }
+
+    /// Tags existants, avec leur nombre de pages.
+    pub fn tags(&self) -> Resultat<Vec<(Etiquette, u32)>> {
+        self.etiquettes(
+            "SELECT t.id, t.nom, COUNT(*) FROM tags t JOIN page_tags pt ON pt.tag_id = t.id
+             GROUP BY t.id ORDER BY t.cle",
+        )
+    }
+
+    /// Nombre total de pages, et nombre de pages sans catégorie.
+    pub fn compter(&self) -> Resultat<(u32, u32)> {
+        Ok(self.connexion.query_row(
+            "SELECT COUNT(*), COUNT(*) - COUNT(categorie_id) FROM pages",
+            [],
+            |l| Ok((l.get(0)?, l.get(1)?)),
+        )?)
+    }
+
+    fn etiquettes(&self, sql: &str) -> Resultat<Vec<(Etiquette, u32)>> {
+        let mut requete = self.connexion.prepare_cached(sql)?;
+        let lignes = requete
+            .query_map([], |l| Ok((Etiquette { id: l.get(0)?, nom: l.get(1)? }, l.get(2)?)))?;
+        Ok(lignes.collect::<Result<_, _>>()?)
+    }
+
+    fn tags_de(&self, page: i64) -> Resultat<Vec<Etiquette>> {
+        let mut requete = self.connexion.prepare_cached(
+            "SELECT t.id, t.nom FROM tags t JOIN page_tags pt ON pt.tag_id = t.id
+             WHERE pt.page_id = ?1 ORDER BY t.cle",
+        )?;
+        let lignes =
+            requete.query_map([page], |l| Ok(Etiquette { id: l.get(0)?, nom: l.get(1)? }))?;
+        Ok(lignes.collect::<Result<_, _>>()?)
+    }
+}
+
+fn verifier_longueur(nom: &str) -> Resultat<()> {
+    if nom.chars().count() > LONGUEUR_MAX_NOM {
+        return Err(Erreur::NomTropLong(nom.to_owned()));
+    }
+    Ok(())
+}
+
+/// Id de la catégorie ou du tag portant ce nom, créé au besoin. `None` si le
+/// nom est vide.
+fn etiquette(tx: &Transaction, table: &str, nom: &str) -> Resultat<Option<i64>> {
+    let nom = nettoyer(nom);
+    let cle = plier(&nom);
+    if cle.is_empty() {
+        return Ok(None);
+    }
+    verifier_longueur(&nom)?;
+    let existant = tx
+        .query_row(&format!("SELECT id FROM {table} WHERE cle = ?1"), [&cle], |l| l.get(0))
+        .optional()?;
+    if existant.is_some() {
+        return Ok(existant);
+    }
+    tx.execute(&format!("INSERT INTO {table} (nom, cle) VALUES (?1, ?2)"), [&nom, &cle])?;
+    Ok(Some(tx.last_insert_rowid()))
+}
+
+fn supprimer_etiquettes_inutilisees(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "DELETE FROM categories WHERE NOT EXISTS
+             (SELECT 1 FROM pages WHERE categorie_id = categories.id);
+         DELETE FROM tags WHERE NOT EXISTS
+             (SELECT 1 FROM page_tags WHERE tag_id = tags.id);",
+    )
+}
+
+fn categorie(ligne: &rusqlite::Row, colonne: usize) -> rusqlite::Result<Option<Etiquette>> {
+    Ok(match ligne.get(colonne)? {
+        Some(id) => Some(Etiquette { id, nom: ligne.get(colonne + 1)? }),
+        None => None,
+    })
+}
+
+fn date(secondes: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(secondes, 0).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> Base {
+        Base::initialiser(Connection::open_in_memory().unwrap()).unwrap()
+    }
+
+    fn saisie(titre: &str, contenu: &str, categorie: &str, tags: &[&str]) -> Saisie {
+        Saisie {
+            titre: titre.into(),
+            contenu: contenu.into(),
+            categorie: categorie.into(),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+        }
+    }
+
+    fn titres(base: &Base, filtre: &Filtre) -> Vec<String> {
+        base.rechercher(filtre).unwrap().into_iter().map(|a| a.titre).collect()
+    }
+
+    fn chercher(base: &Base, texte: &str) -> Vec<String> {
+        titres(base, &Filtre { texte: texte.into(), ..Default::default() })
+    }
+
+    fn noms(etiquettes: Vec<(Etiquette, u32)>) -> Vec<(String, u32)> {
+        etiquettes.into_iter().map(|(e, n)| (e.nom, n)).collect()
+    }
+
+    #[test]
+    fn creer_lire_modifier_supprimer() {
+        let mut b = base();
+        let id = b
+            .enregistrer(None, &saisie("  Ma   page ", "# Salut", "Cuisine", &["facile", "Été"]))
+            .unwrap();
+        let page = b.lire(id).unwrap();
+        assert_eq!(page.titre, "Ma page");
+        assert_eq!(page.contenu, "# Salut");
+        assert_eq!(page.categorie.unwrap().nom, "Cuisine");
+        let tags: Vec<_> = page.tags.into_iter().map(|t| t.nom).collect();
+        assert_eq!(tags, ["Été", "facile"]);
+
+        assert_eq!(b.enregistrer(Some(id), &saisie("Autre", "x", "", &[])).unwrap(), id);
+        let page = b.lire(id).unwrap();
+        assert_eq!((page.titre.as_str(), page.categorie, page.tags.len()), ("Autre", None, 0));
+
+        b.supprimer(id).unwrap();
+        assert!(matches!(b.lire(id), Err(Erreur::PageIntrouvable)));
+        assert!(matches!(
+            b.enregistrer(Some(id), &saisie("Autre", "x", "", &[])),
+            Err(Erreur::PageIntrouvable)
+        ));
+    }
+
+    #[test]
+    fn titre_obligatoire_unique_et_limite() {
+        let mut b = base();
+        assert!(matches!(b.enregistrer(None, &saisie("  ", "", "", &[])), Err(Erreur::TitreVide)));
+        let id = b.enregistrer(None, &saisie("Été", "", "", &[])).unwrap();
+        assert!(matches!(
+            b.enregistrer(None, &saisie("ete", "", "", &[])),
+            Err(Erreur::TitreDejaPris(t)) if t == "Été"
+        ));
+        // Une page n'est pas en conflit avec elle-même.
+        b.enregistrer(Some(id), &saisie("ÉTÉ", "", "", &[])).unwrap();
+        assert!(matches!(
+            b.enregistrer(None, &saisie(&"a".repeat(201), "", "", &[])),
+            Err(Erreur::NomTropLong(_))
+        ));
+    }
+
+    #[test]
+    fn un_echec_ne_modifie_rien() {
+        let mut b = base();
+        let id = b.enregistrer(None, &saisie("A", "avant", "Cat", &["t"])).unwrap();
+        let trop_long = "x".repeat(201);
+        assert!(b.enregistrer(Some(id), &saisie("B", "après", "", &[&trop_long])).is_err());
+        let page = b.lire(id).unwrap();
+        assert_eq!((page.titre.as_str(), page.contenu.as_str()), ("A", "avant"));
+        assert_eq!((page.categorie.unwrap().nom.as_str(), page.tags.len()), ("Cat", 1));
+    }
+
+    #[test]
+    fn etiquettes_partagees_puis_nettoyees() {
+        let mut b = base();
+        let a = b.enregistrer(None, &saisie("A", "", "Recettes", &["Été", "ete"])).unwrap();
+        let c = b.enregistrer(None, &saisie("C", "", "recettes", &["ÉTÉ", "vite"])).unwrap();
+        assert_eq!(noms(b.categories().unwrap()), [("Recettes".into(), 2)]);
+        assert_eq!(noms(b.tags().unwrap()), [("Été".into(), 2), ("vite".into(), 1)]);
+
+        b.supprimer(a).unwrap();
+        // Désormais seule, la page peut corriger le nom de sa catégorie.
+        b.enregistrer(Some(c), &saisie("C", "", "RECETTES", &["Été"])).unwrap();
+        assert_eq!(noms(b.categories().unwrap()), [("RECETTES".into(), 1)]);
+        assert_eq!(noms(b.tags().unwrap()), [("Été".into(), 1)]);
+    }
+
+    #[test]
+    fn recherche_partout_sans_accents() {
+        let mut b = base();
+        b.enregistrer(None, &saisie("Crème brûlée", "Du sucre", "Desserts", &["fête"])).unwrap();
+        b.enregistrer(None, &saisie("Courses", "crème et sucre", "", &[])).unwrap();
+
+        // Le titre l'emporte sur la page plus récente.
+        assert_eq!(chercher(&b, "CREME"), ["Crème brûlée", "Courses"]);
+        assert_eq!(chercher(&b, "sucre fete"), ["Crème brûlée"]);
+        assert_eq!(chercher(&b, "dessert"), ["Crème brûlée"]);
+        assert_eq!(chercher(&b, "absent"), [""; 0]);
+        // Les caractères spéciaux de SQL sont cherchés tels quels.
+        assert_eq!(chercher(&b, "%"), [""; 0]);
+        assert_eq!(chercher(&b, "' OR 1=1 --"), [""; 0]);
+        assert_eq!(chercher(&b, "   ").len(), 2);
+    }
+
+    #[test]
+    fn filtres_combines() {
+        let mut b = base();
+        b.enregistrer(None, &saisie("A", "mot", "Cat", &["x", "y"])).unwrap();
+        b.enregistrer(None, &saisie("B", "mot", "Cat", &["x"])).unwrap();
+        b.enregistrer(None, &saisie("C", "mot", "", &["x"])).unwrap();
+        let cat = FiltreCategorie::Une(b.categories().unwrap()[0].0.id);
+        let tags: Vec<i64> = b.tags().unwrap().iter().map(|(t, _)| t.id).collect();
+
+        let f = |categorie, tags: &[i64]| Filtre {
+            texte: "mot".into(),
+            categorie,
+            tags: tags.to_vec(),
+        };
+        assert_eq!(titres(&b, &f(cat, &[])), ["B", "A"]);
+        assert_eq!(titres(&b, &f(cat, &tags)), ["A"]);
+        assert_eq!(titres(&b, &f(FiltreCategorie::Sans, &tags[..1])), ["C"]);
+        assert_eq!(b.compter().unwrap(), (3, 1));
+    }
+
+    #[test]
+    fn les_donnees_survivent_a_la_reouverture() {
+        let dossier = tempfile::tempdir().unwrap();
+        let chemin = dossier.path().join("wiki.db");
+        let id = {
+            let mut b = Base::ouvrir(&chemin).unwrap();
+            b.enregistrer(None, &saisie("A", "texte", "", &[])).unwrap()
+        };
+        assert_eq!(Base::ouvrir(&chemin).unwrap().lire(id).unwrap().contenu, "texte");
+
+        Connection::open(&chemin).unwrap().pragma_update(None, "user_version", 99).unwrap();
+        assert!(matches!(Base::ouvrir(&chemin), Err(Erreur::VersionTropRecente)));
+    }
+}

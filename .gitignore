@@ -6,3 +6,6 @@
 
 # Configuration locale et secrets
 .env
+
+# Données créées par l'application à côté de l'exécutable
+donnees/
