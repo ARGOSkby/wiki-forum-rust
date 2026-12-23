@@ -44,7 +44,8 @@ L'exécutable se trouve ensuite dans `target/release`.
 2. Dans l'onglet Actions de GitHub, ouvrir « Publier une version » et cliquer
    sur « Run workflow ».
 
-Le workflow lance les tests, compile l'exécutable et crée la release.
+Le workflow attend que « Windows » ait testé et compilé ce commit de `main`, puis
+crée la release avec cet exécutable.
 
 ## Organisation du code
 
