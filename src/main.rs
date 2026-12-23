@@ -53,7 +53,7 @@ fn lancer() -> Result<(), Box<dyn Error>> {
         Box::new(|cc| {
             apparence::installer(&cc.egui_ctx);
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            Ok(Box::new(application::Application::new(base, images)))
+            Ok(Box::new(application::Application::new(base, &donnees)))
         }),
     )
     .map_err(|e| format!("Impossible d'ouvrir la fenêtre :\n\n{e}").into())

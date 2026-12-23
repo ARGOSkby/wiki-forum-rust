@@ -12,10 +12,8 @@ lancez-le. Il crée à côté de lui un dossier `donnees` :
 
 - `donnees/wiki.db` contient toutes les pages ;
 - `donnees/images` accueille les images à afficher dans les pages, avec par
-  exemple `![Mon chat](chat.png)`.
-
-Pour déplacer ou sauvegarder le wiki, fermez l'application puis copiez
-l'exécutable et le dossier `donnees` ensemble.
+  exemple `![Mon chat](chat.png)` ;
+- `donnees/sauvegardes` reçoit une copie du wiki avant chaque import.
 
 | Raccourci | Action |
 |---|---|
@@ -26,6 +24,24 @@ l'exécutable et le dossier `donnees` ensemble.
 La recherche porte sur le titre, le contenu, la catégorie et les tags, sans
 tenir compte des majuscules ni des accents. Une catégorie ou un tag se crée en
 l'écrivant dans une page, et disparaît avec la dernière page qui l'utilise.
+
+## Exporter et importer
+
+Le menu « Base » exporte tout le wiki, pages et images, dans un seul fichier
+`.db`, pour le sauvegarder ou l'emporter sur un autre PC. À l'import, deux choix :
+
+- **Ajouter à mon wiki** garde toutes les pages actuelles. Une page identique
+  n'est pas ajoutée deux fois. Si deux pages ont le même titre mais un contenu
+  différent, celle du fichier est ajoutée sous le nom « Titre (importée) ».
+- **Tout remplacer** ne garde que les pages du fichier. Les images absentes du
+  fichier restent dans `donnees/images`.
+
+Dans les deux cas, le wiki est d'abord sauvegardé dans `donnees/sauvegardes`.
+Pour revenir en arrière, importez cette sauvegarde avec « Tout remplacer ». Ces
+sauvegardes ne sont jamais supprimées automatiquement.
+
+Le fichier exporté est une base SQLite, lisible avec d'autres outils. Un
+`wiki.db` copié à la main s'importe aussi, mais sans ses images.
 
 ## Compilation
 
@@ -51,6 +67,7 @@ Le workflow lance les tests, compile l'exécutable et crée la release.
 | Fichier | Rôle |
 |---|---|
 | `src/base.rs` | Stockage SQLite et recherche |
+| `src/base/echange.rs` | Export et import dans un fichier |
 | `src/markdown.rs` | Analyse et affichage du Markdown |
 | `src/application.rs` | Interface |
 | `src/apparence.rs` | Polices et couleurs |
