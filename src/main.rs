@@ -5,6 +5,7 @@ mod apparence;
 mod application;
 mod base;
 mod markdown;
+mod outils;
 mod texte;
 
 use std::{error::Error, path::PathBuf};

@@ -25,6 +25,17 @@ La recherche porte sur le titre, le contenu, la catégorie et les tags, sans
 tenir compte des majuscules ni des accents. Une catégorie ou un tag se crée en
 l'écrivant dans une page, et disparaît avec la dernière page qui l'utilise.
 
+## Écrire une page
+
+La barre d'outils au-dessus du texte évite de connaître le Markdown : titres,
+gras, italique, barré, listes à puces, numérotées ou de tâches, citation, code,
+lien, tableau et ligne de séparation. Un bouton s'applique au texte sélectionné,
+au mot où se trouve le curseur, ou insère un exemple à remplacer. Cliquer une
+seconde fois retire la mise en forme, et Ctrl+Z annule.
+
+Quand on sélectionne du texte à la souris, une petite barre avec les boutons les
+plus utiles s'affiche aussi sous le curseur.
+
 ## Exporter et importer
 
 Le bouton « Paramètres », en haut à droite, ouvre une fenêtre avec un menu
@@ -73,6 +84,7 @@ crée la release avec un `.zip` qui contient seulement cet exécutable.
 | `src/base/echange.rs` | Export et import dans un fichier |
 | `src/markdown.rs` | Analyse et affichage du Markdown |
 | `src/application.rs` | Interface |
+| `src/outils.rs` | Barres d'outils Markdown de l'éditeur |
 | `src/apparence.rs` | Polices et couleurs |
 | `src/texte.rs` | Comparaison sans casse ni accents |
 

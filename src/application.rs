@@ -6,7 +6,7 @@ use chrono::{DateTime, Local, Utc};
 use eframe::egui::{
     self, Align, Button, CentralPanel, ComboBox, Context, CursorIcon, Frame, Id, Key,
     KeyboardShortcut, Label, Layout, Margin, Modal, Modifiers, Panel, RichText, ScrollArea, Sense,
-    TextEdit, Ui, UiBuilder, ViewportCommand,
+    TextEdit, Ui, UiBuilder, ViewportCommand, text::CCursorRange, text_edit::TextEditState,
 };
 
 use crate::{
@@ -16,10 +16,12 @@ use crate::{
         echange::{self, Bilan, Import, Mode},
     },
     markdown::Document,
+    outils::{self, Outil},
     texte::{nettoyer, plier},
 };
 
 const LARGEUR_LECTURE: f32 = 840.0;
+const CONTENU: &str = "contenu";
 const NOUVELLE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
 const CHERCHER: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
 const ENREGISTRER: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
@@ -43,6 +45,14 @@ struct Editeur {
     /// Séparés par des virgules.
     tags: String,
     contenu: String,
+    /// Dernière sélection dans le contenu, pour la barre d'outils.
+    curseur: Option<CCursorRange>,
+    /// Centre de la petite barre d'outils affichée sous un texte sélectionné à
+    /// la souris. Il reste fixe quand un outil décale le texte, pour pouvoir
+    /// cliquer plusieurs fois au même endroit.
+    barre_flottante: Option<f32>,
+    /// Outil choisi dans cette barre, appliqué à l'affichage suivant.
+    outil_choisi: Option<Outil>,
     /// Saisie au dernier enregistrement, pour détecter les modifications.
     origine: Saisie,
     document: Document,
@@ -57,6 +67,9 @@ impl Editeur {
             categorie,
             tags: String::new(),
             contenu: String::new(),
+            curseur: None,
+            barre_flottante: None,
+            outil_choisi: None,
             origine: Saisie::default(),
             document: Document::default(),
             apercu: true,
@@ -72,6 +85,9 @@ impl Editeur {
             categorie: page.categorie.as_ref().map(|c| c.nom.clone()).unwrap_or_default(),
             tags: page.tags.iter().map(|t| t.nom.as_str()).collect::<Vec<_>>().join(", "),
             contenu: page.contenu.clone(),
+            curseur: None,
+            barre_flottante: None,
+            outil_choisi: None,
             origine: Saisie::default(),
             document: Document::analyser(&page.contenu),
             apercu: true,
@@ -224,13 +240,13 @@ impl Application {
                     _ => None,
                 };
                 let nom = categorie.map(|(c, _)| c.nom.clone()).unwrap_or_default();
-                self.vue = Vue::Edition(Box::new(Editeur::nouveau(nom)));
+                self.editer(Editeur::nouveau(nom), ctx);
                 ctx.memory_mut(|m| m.request_focus(Id::unique("titre")));
             }
             Action::Modifier(id) => {
                 let page = self.base.lire(id);
                 if let Some(page) = self.retenir_erreur(page) {
-                    self.vue = Vue::Edition(Box::new(Editeur::modifier(&page)));
+                    self.editer(Editeur::modifier(&page), ctx);
                 }
             }
             Action::Supprimer(id) => {
@@ -255,6 +271,12 @@ impl Application {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
+    }
+
+    fn editer(&mut self, editeur: Editeur, ctx: &Context) {
+        self.vue = Vue::Edition(Box::new(editeur));
+        // Sinon, Ctrl+Z ramènerait le contenu de la page modifiée avant.
+        TextEditState::default().store(ctx, Id::unique(CONTENU));
     }
 
     fn ouvrir(&mut self, id: i64) {
@@ -588,6 +610,15 @@ impl Application {
             reponse
         });
         ui.add_space(6.0);
+        let champ = Id::unique(CONTENU);
+        let outil = outils::barre(ui).or(editeur.outil_choisi.take());
+        let nouveau_curseur = outil.map(|outil| {
+            let Editeur { contenu, curseur, .. } = &mut **editeur;
+            let curseur = outils::appliquer_au_champ(ui.ctx(), champ, contenu, *curseur, outil);
+            editeur.document = Document::analyser(&editeur.contenu);
+            curseur
+        });
+        ui.add_space(4.0);
 
         if editeur.apercu {
             let largeur = ui.available_width() / 2.0;
@@ -609,17 +640,63 @@ impl Application {
             .frame(Frame::new().inner_margin(Margin { left: 0, right: 10, top: 0, bottom: 0 }))
             .show(ui, |ui| {
                 ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    let reponse = ui.add(
-                        TextEdit::multiline(&mut editeur.contenu)
-                            .id(Id::unique("contenu"))
-                            .code_editor()
-                            .hint_text("Contenu de la page, en Markdown")
-                            .margin(Margin::same(10))
-                            .desired_width(f32::INFINITY)
-                            .min_size(ui.available_size()),
-                    );
-                    if reponse.changed() {
+                    let sortie = TextEdit::multiline(&mut editeur.contenu)
+                        .id(champ)
+                        .code_editor()
+                        .hint_text("Contenu de la page, en Markdown")
+                        .margin(Margin::same(10))
+                        .desired_width(f32::INFINITY)
+                        .min_size(ui.available_size())
+                        .show(ui);
+                    if sortie.response.changed() {
                         editeur.document = Document::analyser(&editeur.contenu);
+                    }
+                    // Tient compte du clic en cours, contrairement à
+                    // `sortie.cursor_range`.
+                    let actif = sortie.response.has_focus();
+                    let affiche = sortie.state.cursor.char_range().filter(|_| actif);
+                    let place = |curseur: CCursorRange| {
+                        let place = sortie.galley.pos_from_cursor(curseur.primary);
+                        place.translate(sortie.galley_pos.to_vec2())
+                    };
+                    if let Some(curseur) = nouveau_curseur {
+                        // Seulement ici : egui désactive un champ, et oublie sa
+                        // sélection, quand on clique ailleurs.
+                        outils::selectionner(ui.ctx(), champ, curseur);
+                        ui.scroll_to_rect(place(curseur).expand(10.0), None);
+                    }
+
+                    let avant = editeur.curseur;
+                    editeur.curseur = nouveau_curseur.or(affiche).or(avant);
+                    let Some(curseur) = editeur.curseur else { return };
+                    match outil {
+                        // Il reste à écrire l'adresse ou le tableau.
+                        Some(Outil::Lien | Outil::Tableau) => editeur.barre_flottante = None,
+                        Some(_) => {}
+                        None if sortie.response.drag_stopped() || sortie.response.clicked() => {
+                            editeur.barre_flottante = Some(place(curseur).center().x);
+                        }
+                        None if editeur.curseur != avant => editeur.barre_flottante = None,
+                        None => {}
+                    }
+                    if curseur.is_empty() || !ui.is_enabled() {
+                        editeur.barre_flottante = None;
+                    }
+                    if let Some(centre) = editeur.barre_flottante {
+                        let ligne = place(curseur).y_range();
+                        let (choisi, survolee) =
+                            outils::barre_flottante(ui.ctx(), centre, ligne, ui.clip_rect());
+                        editeur.outil_choisi = choisi;
+                        if choisi.is_some() {
+                            ui.ctx().request_repaint();
+                        } else if !sortie.response.has_focus() {
+                            if survolee {
+                                // Clic à côté d'un bouton.
+                                outils::selectionner(ui.ctx(), champ, curseur);
+                            } else {
+                                editeur.barre_flottante = None;
+                            }
+                        }
                     }
                 });
             });

@@ -59,7 +59,8 @@ struct Element {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Document(Vec<Bloc>);
 
-fn evenements(source: &str) -> Parser<'_> {
+/// Lit le Markdown avec les extensions que l'application sait afficher.
+pub fn evenements(source: &str) -> Parser<'_> {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     Parser::new_ext(source, options)
