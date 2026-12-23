@@ -1,0 +1,8 @@
+# Fichiers compilés par Cargo
+/target/
+
+# Sauvegardes de rustfmt
+**/*.rs.bk
+
+# Configuration locale et secrets
+.env
