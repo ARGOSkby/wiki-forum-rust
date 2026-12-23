@@ -61,7 +61,7 @@ L'exécutable se trouve ensuite dans `target/release`.
    sur « Run workflow ».
 
 Le workflow attend que « Windows » ait testé et compilé ce commit de `main`, puis
-crée la release avec cet exécutable.
+crée la release avec un `.zip` qui contient seulement cet exécutable.
 
 ## Organisation du code
 

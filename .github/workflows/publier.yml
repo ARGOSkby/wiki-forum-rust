@@ -55,11 +55,11 @@ jobs:
           cat > notes.md <<'FIN'
           Pour Windows 11, rien à installer.
 
-          1. Téléchargez `wiki-forum.exe` ci-dessous. Le fichier `.zip` contient le même exécutable, au cas où le navigateur bloquerait le `.exe`.
-          2. Placez-le dans un dossier où vous pouvez écrire (Documents, clé USB…), puis lancez-le.
+          1. Téléchargez le fichier `.zip` ci-dessous.
+          2. Extrayez `wiki-forum.exe` dans un dossier où vous pouvez écrire (Documents, clé USB…), puis lancez-le. Ne le lancez pas directement depuis le `.zip` : vos pages iraient dans un dossier temporaire.
 
           Vos pages sont enregistrées dans le dossier `donnees`, créé à côté de l'exécutable. Pour mettre à jour l'application, remplacez seulement l'exécutable.
           FIN
           # Échoue si cette version existe déjà, sans rien remplacer.
-          gh release create "v$version" wiki-forum.exe "wiki-forum-v$version.zip" \
+          gh release create "v$version" "wiki-forum-v$version.zip" \
             --target "$GITHUB_SHA" --title "Wiki v$version" --notes-file notes.md
