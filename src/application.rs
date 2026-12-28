@@ -1772,6 +1772,8 @@ impl Application {
                     ui.add_space(12.0);
                     ui.separator();
                     ui.horizontal(|ui| {
+                        let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+                        ui.label(RichText::new(version).weak());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("Fermer").clicked() {
                                 choix = Some(Choix::Rester);
