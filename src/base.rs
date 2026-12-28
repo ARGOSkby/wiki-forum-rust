@@ -9,7 +9,7 @@
 pub mod echange;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     fmt, io,
     path::{Path, PathBuf},
     time::Duration,
@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_i
 
 use crate::{
     markdown,
-    texte::{extrait, nettoyer, plier},
+    texte::{self, extrait, nettoyer, plier},
 };
 
 /// L'étape `n` fait passer le schéma de la version `n` à la version `n + 1`. Ne
@@ -378,6 +378,41 @@ impl Base {
                 l.get(0)
             })
             .optional()?)
+    }
+
+    /// Page portant ce titre, sans tenir compte de la casse ni des accents.
+    pub fn page_titree(&self, titre: &str) -> Resultat<Option<i64>> {
+        Ok(self
+            .connexion
+            .query_row("SELECT id FROM pages WHERE cle = ?1", [texte::cle(titre)], |l| l.get(0))
+            .optional()?)
+    }
+
+    /// Clés des titres de toutes les pages.
+    pub fn cles(&self) -> Resultat<HashSet<String>> {
+        let mut requete = self.connexion.prepare_cached("SELECT cle FROM pages")?;
+        let cles = requete.query_map([], |l| l.get(0))?;
+        Ok(cles.collect::<Result<_, _>>()?)
+    }
+
+    /// Id et titre des autres pages qui contiennent un lien vers celle-ci : par
+    /// ordre alphabétique, puis les pages journalières, des plus récentes aux
+    /// plus anciennes.
+    pub fn renvois(&self, page: &Page) -> Resultat<Vec<(i64, String)>> {
+        let cle = texte::cle(&page.titre);
+        let mut requete = self.connexion.prepare_cached(
+            "SELECT id, titre, contenu FROM pages WHERE id <> ?1 AND instr(contenu, '[[')
+             ORDER BY jour IS NOT NULL, jour DESC, cle",
+        )?;
+        let mut lignes = requete.query([page.id])?;
+        let mut renvois = Vec::new();
+        while let Some(ligne) = lignes.next()? {
+            let contenu: String = ligne.get(2)?;
+            if markdown::pages_liees(&contenu).contains(&cle) {
+                renvois.push((ligne.get(0)?, ligne.get(1)?));
+            }
+        }
+        Ok(renvois)
     }
 
     /// Jours qui ont une page journalière.
@@ -892,6 +927,31 @@ mod tests {
         let version = b.versions(id).unwrap().remove(0);
         b.restaurer(id, &version).unwrap();
         assert_eq!(b.lire(id).unwrap().saisie(), du("Hiver", "avant", "2026-12-28"));
+    }
+
+    #[test]
+    fn liens_entre_pages() {
+        let mut b = base();
+        let ete = b.enregistrer(None, &saisie("Été", "[[Été]] [[Absente]]", "", &[])).unwrap();
+        b.enregistrer(None, &saisie("Zoo", "voir [[ete]]", "", &[])).unwrap();
+        let avril = b.enregistrer(None, &saisie("Avril", "[[ÉTÉ|la suite]]", "", &[])).unwrap();
+        b.enregistrer(None, &saisie("Sans lien", "Été `[[Été]]` [[Hiver]]", "", &[])).unwrap();
+        for (titre, date) in [("Ancienne", "2026-12-01"), ("Récente", "2026-12-28")] {
+            let note = Saisie { jour: Some(jour(date)), ..saisie(titre, "[[Été]]", "", &[]) };
+            b.enregistrer(None, &note).unwrap();
+        }
+        let renvois = |b: &Base| -> Vec<String> {
+            let page = b.lire(ete).unwrap();
+            b.renvois(&page).unwrap().into_iter().map(|(_, titre)| titre).collect()
+        };
+        assert_eq!(renvois(&b), ["Avril", "Zoo", "Récente", "Ancienne"]);
+        b.enregistrer(Some(avril), &saisie("Avril", "", "", &[])).unwrap();
+        assert_eq!(renvois(&b), ["Zoo", "Récente", "Ancienne"]);
+
+        assert_eq!(b.page_titree(" ETE ").unwrap(), Some(ete));
+        assert_eq!(b.page_titree("Absente").unwrap(), None);
+        assert_eq!(b.cles().unwrap().len(), 6);
+        assert!(b.cles().unwrap().contains("ete"));
     }
 
     #[test]

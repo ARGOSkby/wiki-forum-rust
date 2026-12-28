@@ -15,7 +15,7 @@ use eframe::egui::{
     text_edit::TextEditState,
     vec2,
 };
-use pulldown_cmark::{CodeBlockKind, Event, Tag};
+use pulldown_cmark::{CodeBlockKind, Event, LinkType, Tag};
 
 use crate::{apparence::gras, markdown::evenements};
 
@@ -32,6 +32,8 @@ pub enum Outil {
     Citation,
     Code,
     Lien,
+    /// Lien vers une autre page du wiki.
+    LienPage,
     Tableau,
     Separateur,
 }
@@ -47,7 +49,7 @@ fn appliquer(outil: Outil, texte: &mut String, selection: Range<usize>) -> Range
         Outil::Italique => styler(outil, "*", "texte en italique", texte, selection),
         Outil::Barre => styler(outil, "~~", "texte barré", texte, selection),
         Outil::Code => coder(texte, selection),
-        Outil::Lien => lier(texte, selection),
+        Outil::Lien | Outil::LienPage => lier(outil, texte, selection),
         Outil::Tableau => {
             let tableau = "| Colonne 1 | Colonne 2 |\n\
                            | --------- | --------- |\n\
@@ -303,6 +305,15 @@ fn passages(texte: &str) -> Vec<Passage> {
             Event::Start(Tag::Emphasis) => (Outil::Italique, 1),
             Event::Start(Tag::Strikethrough) => (Outil::Barre, serie('~')),
             Event::Code(_) => (Outil::Code, serie('`')),
+            Event::Start(Tag::Link { link_type: LinkType::WikiLink { has_pothole }, .. }) => {
+                // Sans texte à part, `[[Titre]]` n'a rien à mettre en forme.
+                let texte = source.find('|').filter(|_| has_pothole);
+                let interieur = match texte {
+                    Some(barre) => plage.start + barre + 1..plage.end - 2,
+                    None => plage.start..plage.start,
+                };
+                return Some(Passage { outil: Some(Outil::LienPage), plage, interieur });
+            }
             Event::Start(Tag::Link { .. }) => {
                 let fin = source.rfind("](").unwrap_or(0);
                 let interieur = plage.start + fin.min(1)..plage.start + fin;
@@ -357,7 +368,7 @@ fn etendre(mut morceau: Range<usize>, outil: Outil, passages: &[Passage]) -> Ran
             let chevauche = morceau.start < plage.end && plage.start < morceau.end;
             // Dans du code, les marques s'afficheraient telles quelles.
             let dedans = *autre != Some(Outil::Code) && contient(interieur, &morceau);
-            let absorbe = touche && *autre == Some(outil) && outil != Outil::Lien;
+            let absorbe = touche && *autre == Some(outil) && !est_lien(*autre);
             if absorbe || (chevauche && !dedans) {
                 morceau = morceau.start.min(plage.start)..morceau.end.max(plage.end);
             }
@@ -494,13 +505,22 @@ fn coder(texte: &mut String, selection: Range<usize>) -> Range<usize> {
     retouches.terminer(texte, contenu)
 }
 
-fn lier(texte: &mut String, selection: Range<usize>) -> Range<usize> {
+fn est_lien(outil: Option<Outil>) -> bool {
+    matches!(outil, Some(Outil::Lien | Outil::LienPage))
+}
+
+/// Lien vers une adresse ou une page.
+fn lier(outil: Outil, texte: &mut String, selection: Range<usize>) -> Range<usize> {
     const EXEMPLE: &str = "texte du lien";
     let passages = passages(texte);
-    // Dans un lien, choisit son adresse pour la changer.
-    for Passage { outil, plage, interieur } in &passages {
+    // Dans un lien, choisit son adresse ou sa page pour en changer.
+    for Passage { outil: autre, plage, interieur } in &passages {
         let au_bord = selection.is_empty() && [plage.start, plage.end].contains(&selection.start);
-        if *outil == Some(Outil::Lien) && contient(plage, &selection) && !au_bord {
+        if est_lien(*autre) && contient(plage, &selection) && !au_bord {
+            if *autre == Some(Outil::LienPage) {
+                let fin = if interieur.is_empty() { plage.end - 2 } else { interieur.start - 1 };
+                return plage.start + 2..fin;
+            }
             // Une adresse seule s'écrit `<https://…>`.
             let seule = interieur.start == plage.start;
             let debut = if seule { plage.start + 1 } else { interieur.end + 2 };
@@ -512,12 +532,15 @@ fn lier(texte: &mut String, selection: Range<usize>) -> Range<usize> {
         .into_iter()
         .next()
         .or_else(|| mot_autour(texte, selection.end))
-        .map(|morceau| etendre(morceau, Outil::Lien, &passages))
+        .map(|morceau| etendre(morceau, outil, &passages))
         .unwrap_or(selection.end..selection.end);
     let contenu = &texte[morceau.clone()];
     let est_adresse = !contenu.contains(char::is_whitespace)
         && ["http://", "https://", "mailto:"].iter().any(|debut| contenu.starts_with(debut));
-    let (lien, choisi) = if est_adresse {
+    let (lien, choisi) = if outil == Outil::LienPage {
+        let titre = if contenu.is_empty() { "Titre de la page" } else { contenu };
+        (format!("[[{titre}]]"), 2..2 + titre.len())
+    } else if est_adresse {
         (format!("[{EXEMPLE}]({contenu})"), 1..1 + EXEMPLE.len())
     } else if contenu.is_empty() {
         (format!("[{EXEMPLE}](https://)"), 1..1 + EXEMPLE.len())
@@ -590,7 +613,7 @@ pub fn barre(ui: &mut Ui) -> Option<Outil> {
             &[
                 &[Outil::Gras, Outil::Italique, Outil::Barre],
                 &[Outil::Puces, Outil::Numeros, Outil::Taches],
-                &[Outil::Citation, Outil::Code, Outil::Lien],
+                &[Outil::Citation, Outil::Code, Outil::Lien, Outil::LienPage],
                 &[Outil::Tableau, Outil::Separateur],
             ],
         );
@@ -635,7 +658,7 @@ pub fn barre_flottante(
                             &[Outil::Titre(1), Outil::Titre(2)],
                             &[Outil::Gras, Outil::Italique, Outil::Barre],
                             &[Outil::Puces, Outil::Numeros],
-                            &[Outil::Code, Outil::Lien],
+                            &[Outil::Code, Outil::Lien, Outil::LienPage],
                         ],
                     )
                 })
@@ -668,6 +691,9 @@ fn boutons(ui: &mut Ui, groupes: &[&[Outil]]) -> Option<Outil> {
                 Outil::Citation => icone(ui, "Citation", dessiner_citation),
                 Outil::Code => bouton(ui, "Code", RichText::new("</>").monospace().size(13.0)),
                 Outil::Lien => icone(ui, "Lien", dessiner_lien),
+                Outil::LienPage => {
+                    bouton(ui, "Lien vers une page", RichText::new("[[ ]]").monospace().size(13.0))
+                }
                 Outil::Tableau => icone(ui, "Tableau", dessiner_tableau),
                 Outil::Separateur => icone(ui, "Ligne de séparation", dessiner_separateur),
             };
@@ -902,6 +928,21 @@ mod tests {
     }
 
     #[test]
+    fn liens_vers_une_page() {
+        assert_eq!(essayer(Outil::LienPage, "voir ‹Été 2026›."), "voir [[‹Été 2026›]].");
+        assert_eq!(essayer(Outil::LienPage, "voir É¦té."), "voir [[‹Été›]].");
+        assert_eq!(essayer(Outil::LienPage, "voir ¦"), "voir [[‹Titre de la page›]]");
+        // Sur un lien existant, choisit la page ou l'adresse.
+        assert_eq!(essayer(Outil::LienPage, "[[É¦té]]"), "[[‹Été›]]");
+        assert_eq!(essayer(Outil::Lien, "[[Été|l'é¦té]]"), "[[‹Été›|l'été]]");
+        assert_eq!(essayer(Outil::LienPage, "[i¦ci](https://x.fr)"), "[ici](‹https://x.fr›)");
+        // La mise en forme entoure le lien au lieu de changer le titre.
+        aller_retour(Outil::Gras, "‹[[Été]]›", "**‹[[Été]]›**");
+        assert_eq!(essayer(Outil::Gras, "[[‹Été› 2026]]"), "**[[‹Été› 2026]]**");
+        assert_eq!(essayer(Outil::Gras, "[[Été|un ‹mot›]]"), "[[Été|un **‹mot›**]]");
+    }
+
+    #[test]
     fn tableaux_et_separateurs() {
         let tableau = "| ‹Colonne 1› | Colonne 2 |\n| --------- | --------- |\n\
                        | texte     | texte     |\n| texte     | texte     |";
@@ -915,7 +956,7 @@ mod tests {
     #[test]
     fn toutes_les_selections() {
         let source = "# é *a* **b\n> c** `d\n\n1. [e](f) ![g](h)\r\n  - [x] ~~i~~ <b>\n\n\
-                      ```x\n***j*\n```\n\u{a0}\n|k|\n|-|\n> ```\nl";
+                      ```x\n***j*\n```\n\u{a0}[[m]] [[n|o]] [[p|]]\n|k|\n|-|\n> ```\nl";
         let positions: Vec<usize> =
             source.char_indices().map(|(i, _)| i).chain([source.len()]).collect();
         for outil in [
@@ -930,6 +971,7 @@ mod tests {
             Outil::Citation,
             Outil::Code,
             Outil::Lien,
+            Outil::LienPage,
             Outil::Tableau,
             Outil::Separateur,
         ] {

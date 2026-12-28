@@ -30,12 +30,24 @@ l'écrivant dans une page, et disparaît avec la dernière page qui l'utilise.
 
 La barre d'outils au-dessus du texte évite de connaître le Markdown : titres,
 gras, italique, barré, listes à puces, numérotées ou de tâches, citation, code,
-lien, tableau et ligne de séparation. Un bouton s'applique au texte sélectionné,
-au mot où se trouve le curseur, ou insère un exemple à remplacer. Cliquer une
-seconde fois retire la mise en forme, et Ctrl+Z annule.
+lien web, lien vers une page, tableau et ligne de séparation. Un bouton
+s'applique au texte sélectionné, au mot où se trouve le curseur, ou insère un
+exemple à remplacer. Cliquer une seconde fois retire la mise en forme, et Ctrl+Z
+annule.
 
 Quand on sélectionne du texte à la souris, une petite barre avec les boutons les
 plus utiles s'affiche aussi sous le curseur.
+
+## Liens entre pages
+
+`[[Titre de la page]]` crée un lien vers une autre page, sans tenir compte des
+majuscules ni des accents. `[[Titre de la page|autre texte]]` affiche un autre
+texte. Un lien rouge mène à une page qui n'existe pas encore : cliquer dessus la
+crée avec ce titre.
+
+En bas de chaque page, « Pages qui renvoient ici » donne la liste des pages qui
+contiennent un lien vers elle. Renommer une page ne corrige pas les liens des
+autres pages : ils deviennent rouges, et sont à modifier à la main.
 
 ## Notes journalières
 

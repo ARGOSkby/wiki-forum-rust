@@ -3,15 +3,21 @@
 //! Le texte est d'abord converti en une liste de blocs, que l'on peut garder
 //! d'une image à l'autre, puis ces blocs sont dessinés avec egui.
 
-use std::path::{Component, Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Component, Path, PathBuf},
+};
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText,
     Stroke, TextStyle, Ui, vec2,
 };
-use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, Event, LinkType, Options, Parser, Tag, TagEnd};
 
-use crate::apparence::{TAILLE_TEXTE, gras};
+use crate::{
+    apparence::{TAILLE_TEXTE, gras},
+    texte::{cle, nettoyer},
+};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Style {
@@ -19,7 +25,14 @@ struct Style {
     italique: bool,
     barre: bool,
     code: bool,
-    lien: Option<String>,
+    lien: Option<Lien>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Lien {
+    Adresse(String),
+    /// Titre d'une page du wiki, qui n'existe pas forcément.
+    Page(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -61,8 +74,10 @@ pub struct Document(Vec<Bloc>);
 
 /// Lit le Markdown avec les extensions que l'application sait afficher.
 pub fn evenements(source: &str) -> Parser<'_> {
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_WIKILINKS;
     Parser::new_ext(source, options)
 }
 
@@ -79,7 +94,19 @@ pub fn texte_brut(source: &str) -> String {
             _ => {}
         }
     }
-    crate::texte::nettoyer(&texte)
+    nettoyer(&texte)
+}
+
+/// Clés des titres vers lesquels le texte contient un lien `[[Titre]]`.
+pub fn pages_liees(source: &str) -> HashSet<String> {
+    evenements(source)
+        .filter_map(|evenement| match evenement {
+            Event::Start(Tag::Link { link_type: LinkType::WikiLink { .. }, dest_url, .. }) => {
+                Some(cle(&dest_url))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn est_en_ligne(fin: TagEnd) -> bool {
@@ -99,13 +126,17 @@ impl Document {
         self.0.is_empty()
     }
 
-    /// `images` est le dossier où chercher les images des pages.
-    pub fn afficher(&self, ui: &mut Ui, images: &Path) {
+    /// `images` est le dossier où chercher les images des pages, et `titres`
+    /// contient les clés des titres existants. Renvoie le titre de la page dont
+    /// le lien vient d'être cliqué.
+    pub fn afficher(&self, ui: &mut Ui, images: &Path, titres: &HashSet<String>) -> Option<String> {
+        let mut rendu = Rendu { images, titres, page_choisie: None };
         ui.scope(|ui| {
             // Sinon la première ligne d'un paragraphe a la hauteur d'un bouton.
             ui.spacing_mut().interact_size.y = 0.0;
-            afficher_blocs(ui, &self.0, images);
+            afficher_blocs(ui, &self.0, &mut rendu);
         });
+        rendu.page_choisie
     }
 }
 
@@ -198,7 +229,12 @@ fn lire_fragment(evt: Event, parser: &mut Parser, styles: &mut Vec<Style>, ligne
             Tag::Strong => Style { gras: true, ..courant },
             Tag::Emphasis => Style { italique: true, ..courant },
             Tag::Strikethrough => Style { barre: true, ..courant },
-            Tag::Link { dest_url, .. } => Style { lien: Some(dest_url.into_string()), ..courant },
+            Tag::Link { link_type: LinkType::WikiLink { .. }, dest_url, .. } => {
+                Style { lien: Some(Lien::Page(nettoyer(&dest_url))), ..courant }
+            }
+            Tag::Link { dest_url, .. } => {
+                Style { lien: Some(Lien::Adresse(dest_url.into_string())), ..courant }
+            }
             _ => courant,
         }),
         Event::End(_) => {
@@ -243,17 +279,24 @@ fn lire_texte(parser: &mut Parser) -> String {
 
 // ---------------------------------------------------------------- Affichage
 
-fn afficher_blocs(ui: &mut Ui, blocs: &[Bloc], images: &Path) {
+struct Rendu<'a> {
+    images: &'a Path,
+    titres: &'a HashSet<String>,
+    /// Titre de la page dont le lien vient d'être cliqué.
+    page_choisie: Option<String>,
+}
+
+fn afficher_blocs(ui: &mut Ui, blocs: &[Bloc], rendu: &mut Rendu) {
     for (i, bloc) in blocs.iter().enumerate() {
         if i > 0 {
             let espace = if matches!(bloc, Bloc::Titre(..)) { 14.0 } else { 6.0 };
             ui.add_space(espace);
         }
-        ui.push_id(i, |ui| afficher_bloc(ui, bloc, images));
+        ui.push_id(i, |ui| afficher_bloc(ui, bloc, rendu));
     }
 }
 
-fn afficher_bloc(ui: &mut Ui, bloc: &Bloc, images: &Path) {
+fn afficher_bloc(ui: &mut Ui, bloc: &Bloc, rendu: &mut Rendu) {
     match bloc {
         Bloc::Titre(niveau, ligne) => {
             let taille = match niveau {
@@ -262,12 +305,12 @@ fn afficher_bloc(ui: &mut Ui, bloc: &Bloc, images: &Path) {
                 3 => 18.5,
                 _ => 16.0,
             };
-            afficher_ligne(ui, ligne, taille, true, images);
+            afficher_ligne(ui, ligne, taille, true, rendu);
             if *niveau <= 2 {
                 ui.separator();
             }
         }
-        Bloc::Paragraphe(ligne) => afficher_ligne(ui, ligne, TAILLE_TEXTE, false, images),
+        Bloc::Paragraphe(ligne) => afficher_ligne(ui, ligne, TAILLE_TEXTE, false, rendu),
         Bloc::Code(code) => {
             Frame::new()
                 .fill(ui.visuals().text_edit_bg_color())
@@ -285,7 +328,7 @@ fn afficher_bloc(ui: &mut Ui, bloc: &Bloc, images: &Path) {
                 .inner_margin(Margin { left: 16, right: 0, top: 2, bottom: 2 })
                 .show(ui, |ui| {
                     ui.visuals_mut().override_text_color = Some(ui.visuals().weak_text_color());
-                    afficher_blocs(ui, blocs, images);
+                    afficher_blocs(ui, blocs, rendu);
                 })
                 .response;
             let barre = egui::Rect::from_min_size(
@@ -297,17 +340,23 @@ fn afficher_bloc(ui: &mut Ui, bloc: &Bloc, images: &Path) {
         }
         Bloc::Liste { debut, elements } => {
             for (i, element) in elements.iter().enumerate() {
-                ui.push_id(i, |ui| afficher_element(ui, *debut, i, element, images));
+                ui.push_id(i, |ui| afficher_element(ui, *debut, i, element, rendu));
             }
         }
-        Bloc::Tableau { alignements, lignes } => afficher_tableau(ui, alignements, lignes, images),
+        Bloc::Tableau { alignements, lignes } => afficher_tableau(ui, alignements, lignes, rendu),
         Bloc::Separateur => {
             ui.separator();
         }
     }
 }
 
-fn afficher_element(ui: &mut Ui, debut: Option<u64>, i: usize, element: &Element, images: &Path) {
+fn afficher_element(
+    ui: &mut Ui,
+    debut: Option<u64>,
+    i: usize,
+    element: &Element,
+    rendu: &mut Rendu,
+) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let puce = match debut {
@@ -329,7 +378,7 @@ fn afficher_element(ui: &mut Ui, debut: Option<u64>, i: usize, element: &Element
                 }
             },
         );
-        ui.vertical(|ui| afficher_blocs(ui, &element.blocs, images));
+        ui.vertical(|ui| afficher_blocs(ui, &element.blocs, rendu));
     });
 }
 
@@ -364,12 +413,12 @@ fn texte_mis_en_forme(texte: &str, style: &Style, taille: f32, en_gras: bool) ->
     rendu
 }
 
-fn afficher_ligne(ui: &mut Ui, ligne: &Ligne, taille: f32, en_gras: bool, images: &Path) {
+fn afficher_ligne(ui: &mut Ui, ligne: &Ligne, taille: f32, en_gras: bool, rendu: &mut Rendu) {
     // Une image occupe sa propre ligne ; le reste s'écoule normalement.
     for partie in ligne.chunk_by(|a, b| !est_coupure(a) && !est_coupure(b)) {
         match &partie[0] {
             Fragment::Image { source, description } => {
-                afficher_image(ui, source, description, images);
+                afficher_image(ui, source, description, rendu.images);
             }
             // Le changement de partie suffit à passer à la ligne.
             Fragment::SautDeLigne => {}
@@ -378,19 +427,40 @@ fn afficher_ligne(ui: &mut Ui, ligne: &Ligne, taille: f32, en_gras: bool, images
                     ui.spacing_mut().item_spacing.x = 0.0;
                     for fragment in partie {
                         let Fragment::Texte(style, texte) = fragment else { continue };
-                        let rendu = texte_mis_en_forme(texte, style, taille, en_gras);
+                        let texte = texte_mis_en_forme(texte, style, taille, en_gras);
                         match &style.lien {
-                            Some(lien) if lien_autorise(lien) => {
-                                ui.hyperlink_to(rendu, lien).on_hover_text(lien);
+                            Some(Lien::Adresse(lien)) if lien_autorise(lien) => {
+                                ui.hyperlink_to(texte, lien).on_hover_text(lien);
+                            }
+                            Some(Lien::Page(titre)) => {
+                                if lien_vers_page(ui, texte, titre, rendu.titres).clicked() {
+                                    rendu.page_choisie = Some(titre.clone());
+                                }
                             }
                             _ => {
-                                ui.label(rendu);
+                                ui.label(texte);
                             }
                         }
                     }
                 });
             }
         }
+    }
+}
+
+/// Le lien est rouge si la page n'existe pas encore.
+fn lien_vers_page(
+    ui: &mut Ui,
+    texte: RichText,
+    titre: &str,
+    titres: &HashSet<String>,
+) -> egui::Response {
+    if titres.contains(&cle(titre)) {
+        ui.link(texte).on_hover_text(titre)
+    } else {
+        let rouge = ui.visuals().error_fg_color;
+        ui.link(texte.color(rouge))
+            .on_hover_text(format!("« {titre} » n'existe pas encore. Cliquez pour créer la page."))
     }
 }
 
@@ -441,7 +511,12 @@ fn afficher_image(ui: &mut Ui, source: &str, description: &str, images: &Path) {
     }
 }
 
-fn afficher_tableau(ui: &mut Ui, alignements: &[Alignment], lignes: &[Vec<Ligne>], images: &Path) {
+fn afficher_tableau(
+    ui: &mut Ui,
+    alignements: &[Alignment],
+    lignes: &[Vec<Ligne>],
+    rendu: &mut Rendu,
+) {
     const MARGE: f32 = 8.0;
     let colonnes = alignements.len();
     if colonnes == 0 {
@@ -497,7 +572,7 @@ fn afficher_tableau(ui: &mut Ui, alignements: &[Alignment], lignes: &[Vec<Ligne>
                                                     cellule,
                                                     TAILLE_TEXTE,
                                                     l == 0,
-                                                    images,
+                                                    rendu,
                                                 );
                                             });
                                         });
@@ -633,6 +708,37 @@ mod tests {
             ),
             "Titre Un mot, lien suite a b x y 1 2"
         );
+    }
+
+    #[test]
+    fn liens_entre_pages() {
+        let lien = |titre: &str, t: &str| {
+            let lien = Some(Lien::Page(titre.into()));
+            Fragment::Texte(Style { lien, ..Default::default() }, t.into())
+        };
+        assert_eq!(
+            blocs("Voir [[Été 2026]] et [[ Été  2026 |l'été]]."),
+            [Bloc::Paragraphe(vec![
+                texte("Voir "),
+                lien("Été 2026", "Été 2026"),
+                texte(" et "),
+                lien("Été 2026", "l'été"),
+                texte("."),
+            ])]
+        );
+        assert_eq!(
+            blocs("[[Projet [v2] ]]"),
+            [Bloc::Paragraphe(vec![lien("Projet [v2]", "Projet [v2] ")])]
+        );
+        assert_eq!(
+            blocs("[[A_b_ *c* & d]]"),
+            [Bloc::Paragraphe(vec![lien("A_b_ *c* & d", "A_b_ *c* & d")])]
+        );
+        assert_eq!(texte_brut("a [[Page|b]] [[c]]"), "a b c");
+
+        let source = "- [[Été]]\n- **[[ETE|x]]**\n\n|a|\n|-|\n|[[Cœur]]|\n\n\
+                      `[[code]]` \\[[non]] [[]] [web](http://x.fr)\n\n```\n[[bloc]]\n```";
+        assert_eq!(pages_liees(source), HashSet::from(["ete".into(), "coeur".into()]));
     }
 
     #[test]
