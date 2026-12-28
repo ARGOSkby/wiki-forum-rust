@@ -32,6 +32,11 @@ pub fn nettoyer(texte: &str) -> String {
     texte.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Ce qui identifie une page, une catégorie ou un tag d'après son nom.
+pub fn cle(nom: &str) -> String {
+    plier(&nettoyer(nom))
+}
+
 /// Extrait d'environ `longueur` caractères, autour du premier des `mots`
 /// (déjà pliés) trouvé dans le texte, ou à défaut le début du texte.
 pub fn extrait(texte: &str, mots: &[String], longueur: usize) -> String {
