@@ -25,7 +25,9 @@ use crate::{
         separer_tags,
     },
     calendrier::{self, Choix as ChoixDuJour},
-    connexion, images,
+    connexion,
+    emplacement::{self, Emplacement, Remplissage},
+    images,
     markdown::{self, Document},
     outils::{self, Outil},
     texte::{nettoyer, plier},
@@ -48,6 +50,8 @@ enum Vue {
     Historique(Box<Historique>),
     /// La base en ligne est choisie, mais pas encore joignable.
     Deconnectee,
+    /// La base de ce PC est choisie, mais elle ne s'ouvre pas.
+    Introuvable,
 }
 
 struct Lecture {
@@ -202,6 +206,10 @@ enum Action {
     /// Saisir les réglages de la base en ligne.
     ReglerConnexion,
     UtiliserBaseLocale,
+    /// Revenir à la base en ligne, avec les derniers réglages s'ils suffisent.
+    UtiliserBaseEnLigne,
+    /// Choisir un autre dossier pour la base de ce PC.
+    ChoisirDossier,
     Quitter,
 }
 
@@ -264,6 +272,12 @@ enum Dialogue {
     CopierVersEnLigne {
         pages: u32,
     },
+    /// Confirmer le nouveau dossier de la base de ce PC.
+    ChangerDossier {
+        dossier: PathBuf,
+        /// Nombre de pages du wiki qui s'y trouve déjà.
+        pages: Option<u32>,
+    },
     Abandonner(Action),
     Supprimer {
         id: i64,
@@ -280,11 +294,10 @@ enum Dialogue {
 pub struct Application {
     ctx: Context,
     base: Base,
-    /// Dossier de la base de ce PC et des réglages.
-    donnees: PathBuf,
+    /// Dossier de la base de ce PC, et celui des réglages.
+    emplacement: Emplacement,
     /// Images de la base utilisée.
     images: PathBuf,
-    sauvegardes: PathBuf,
     choix: connexion::Choix,
     tache: Option<Tache>,
     /// Contenu affiché dont les images sont peut-être à télécharger.
@@ -307,14 +320,12 @@ pub struct Application {
 }
 
 impl Application {
-    /// `base` est celle de ce PC.
-    pub fn new(base: Base, donnees: PathBuf, ctx: &Context) -> Self {
+    pub fn new(emplacement: Emplacement, ctx: &Context) -> Result<Self, Erreur> {
         let mut application = Self {
             ctx: ctx.clone(),
-            base,
-            images: donnees.join("images"),
-            sauvegardes: donnees.join("sauvegardes"),
-            donnees,
+            base: Base::absente()?,
+            images: emplacement.images(),
+            emplacement,
             choix: connexion::Choix::default(),
             tache: None,
             images_a_verifier: None,
@@ -331,15 +342,18 @@ impl Application {
             erreur: None,
             fermeture_confirmee: false,
         };
-        let choix = connexion::Choix::lire(&application.donnees);
+        let choix = connexion::Choix::lire(application.emplacement.reglages());
         application.choix = application.retenir_erreur(choix).unwrap_or_default();
-        if application.choix.en_ligne {
-            application.vue = Vue::Deconnectee;
-            application.reconnecter();
-        } else {
-            application.actualiser();
-        }
-        application
+        // Même si la base en ligne est choisie, pour reprendre l'ancien wiki.
+        application.ouvrir_base_locale(|application, resultat| {
+            if application.choix.en_ligne {
+                application.vue = Vue::Deconnectee;
+                application.reconnecter();
+            } else {
+                application.afficher_base_locale(resultat);
+            }
+        });
+        Ok(application)
     }
 
     /// Mène `travail` à part, puis applique son résultat. En attendant, un
@@ -439,9 +453,12 @@ impl Application {
                         formulaire.retenir.then_some(formulaire.mot_de_passe.as_str());
                     application.choix = connexion::Choix::en_ligne(reglages, mot_de_passe);
                     application.passer_en_ligne(base);
-                    let resultat = application.choix.ecrire(&application.donnees);
+                    let resultat = application.choix.ecrire(application.emplacement.reglages());
                     application.retenir_erreur(resultat);
                     application.proposer_copie();
+                    if application.erreur.is_some() {
+                        application.dialogue = None;
+                    }
                 }
                 Err(erreur) => {
                     formulaire.erreur = Some(erreur.to_string());
@@ -465,16 +482,17 @@ impl Application {
 
     fn passer_en_ligne(&mut self, base: Base) {
         let dossier = self.choix.reglages.nom_de_dossier();
-        self.changer_de_base(base, self.donnees.join("images-en-ligne").join(dossier));
+        let images = self.emplacement.reglages().join("images-en-ligne").join(dossier);
+        self.changer_de_base(base, images);
     }
 
-    fn utiliser_base_locale(&mut self) {
-        let base = Base::ouvrir(&self.donnees.join("wiki.db"));
-        let Some(base) = self.retenir_erreur(base) else { return };
-        self.changer_de_base(base, self.donnees.join("images"));
-        self.choix.en_ligne = false;
-        let resultat = self.choix.ecrire(&self.donnees);
-        self.retenir_erreur(resultat);
+    /// Se reconnecte sans rien demander si le mot de passe est retenu.
+    fn utiliser_base_en_ligne(&mut self) {
+        if self.choix.mot_de_passe().is_some() {
+            self.valider_connexion(Box::new(Formulaire::nouveau(&self.choix)));
+        } else {
+            self.regler_connexion();
+        }
     }
 
     fn changer_de_base(&mut self, base: Base, images: PathBuf) {
@@ -482,8 +500,135 @@ impl Application {
         self.images = images;
         self.filtre = Filtre::default();
         self.vue = Vue::Liste;
-        self.dialogue = None;
+        // Un autre wiki peut avoir des images différentes au même endroit.
+        self.ctx.forget_all_images();
         self.actualiser();
+        if self.erreur.is_some() {
+            // Les paramètres cacheraient l'erreur.
+            self.dialogue = None;
+        }
+    }
+
+    // ------------------------------------------------------- Base de ce PC
+
+    fn utiliser_base_locale(&mut self) {
+        self.ouvrir_base_locale(Self::afficher_base_locale);
+    }
+
+    /// `suite` reçoit aussi le dossier de l'ancien wiki, s'il vient d'être copié.
+    fn ouvrir_base_locale(
+        &mut self,
+        suite: impl FnOnce(&mut Self, Resultat<(Base, Option<PathBuf>)>) + Send + 'static,
+    ) {
+        let mut emplacement = self.emplacement.clone();
+        self.lancer("Ouverture du wiki…", move || {
+            let resultat = emplacement.ouvrir();
+            move |application: &mut Self| {
+                application.emplacement = emplacement;
+                suite(application, resultat);
+            }
+        });
+    }
+
+    fn afficher_base_locale(&mut self, resultat: Resultat<(Base, Option<PathBuf>)>) {
+        let absente = Base::absente();
+        match self.retenir_erreur(resultat) {
+            Some((base, repris)) => {
+                self.passer_en_local(base);
+                if let Some(ancien) = repris {
+                    self.dialogue = Some(Dialogue::Information {
+                        titre: "Votre wiki a changé de dossier",
+                        lignes: vec![
+                            "Vos pages, vos images et vos sauvegardes ont été copiées dans :"
+                                .to_owned(),
+                            self.emplacement.dossier().display().to_string(),
+                            format!(
+                                "L'ancien dossier n'a pas été modifié, mais il ne sert plus : {}",
+                                ancien.display()
+                            ),
+                        ],
+                    });
+                }
+            }
+            None => {
+                if let Some(absente) = self.retenir_erreur(absente) {
+                    self.base = absente;
+                }
+                self.vue = Vue::Introuvable;
+                self.dialogue = None;
+            }
+        }
+    }
+
+    fn passer_en_local(&mut self, base: Base) {
+        self.changer_de_base(base, self.emplacement.images());
+        if self.choix.en_ligne {
+            self.choix.en_ligne = false;
+            let resultat = self.choix.ecrire(self.emplacement.reglages());
+            if self.retenir_erreur(resultat).is_none() {
+                self.dialogue = None;
+            }
+        }
+    }
+
+    /// Fait choisir un dossier, puis demande quoi y mettre.
+    fn choisir_dossier(&mut self, fenetre: &eframe::Frame) {
+        let choix = rfd::FileDialog::new()
+            .set_parent(fenetre)
+            .set_title("Choisir le dossier du wiki")
+            .set_directory(self.emplacement.dossier())
+            .pick_folder();
+        let Some(choisi) = choix else { return };
+        let destination = self.emplacement.destination(&choisi);
+        let Some(destination) = self.retenir_erreur(destination) else { return };
+        let Some(dossier) = destination else {
+            if matches!(self.vue, Vue::Introuvable) {
+                self.utiliser_base_locale();
+            } else {
+                self.dialogue = Some(Dialogue::Information {
+                    titre: "Rien à changer",
+                    lignes: vec!["Votre wiki se trouve déjà dans ce dossier.".to_owned()],
+                });
+            }
+            return;
+        };
+        let pages = emplacement::compter(&dossier);
+        if let Some(pages) = self.retenir_erreur(pages) {
+            self.dialogue = Some(Dialogue::ChangerDossier { dossier, pages });
+        }
+    }
+
+    fn changer_dossier(&mut self, dossier: PathBuf, remplissage: Remplissage) {
+        let mut emplacement = self.emplacement.clone();
+        let texte = match remplissage {
+            Remplissage::Copier => "Copie de votre wiki…",
+            Remplissage::Garder => "Ouverture du wiki…",
+        };
+        self.lancer(texte, move || {
+            let resultat = emplacement.changer(&dossier, remplissage);
+            move |application: &mut Self| {
+                let Some(base) = application.retenir_erreur(resultat) else { return };
+                let ancien = std::mem::replace(&mut application.emplacement, emplacement);
+                application.passer_en_local(base);
+                if application.erreur.is_some() {
+                    return;
+                }
+                application.dialogue = Some(match remplissage {
+                    Remplissage::Copier => Dialogue::Information {
+                        titre: "Dossier changé",
+                        lignes: vec![
+                            "Votre wiki se trouve maintenant dans :".to_owned(),
+                            dossier.display().to_string(),
+                            format!(
+                                "Les pages laissées dans l'ancien dossier ne changeront plus : {}",
+                                ancien.dossier().display()
+                            ),
+                        ],
+                    },
+                    Remplissage::Garder => Dialogue::Parametres,
+                });
+            }
+        });
     }
 
     /// Une base en ligne toute neuve est vide : les pages de ce PC peuvent y
@@ -492,22 +637,20 @@ impl Application {
         if self.erreur.is_some() || self.nombres.total > 0 {
             return;
         }
-        let locale = Base::ouvrir(&self.donnees.join("wiki.db")).and_then(|b| b.compter());
-        if let Some(nombres) = self.retenir_erreur(locale)
-            && nombres.total > 0
-        {
-            self.dialogue = Some(Dialogue::CopierVersEnLigne { pages: nombres.total });
+        let pages = emplacement::compter(self.emplacement.dossier());
+        if let Some(pages) = self.retenir_erreur(pages).flatten().filter(|n| *n > 0) {
+            self.dialogue = Some(Dialogue::CopierVersEnLigne { pages });
         }
     }
 
     fn copier_vers_en_ligne(&mut self) {
-        let (donnees, images) = (self.donnees.clone(), self.images.clone());
+        let (emplacement, images) = (self.emplacement.clone(), self.images.clone());
         self.lancer_avec_base(
             "Copie de vos pages dans la base en ligne…",
             move |base| {
-                let locale = Base::ouvrir(&donnees.join("wiki.db"))?;
-                let copie = donnees.join("copie-vers-en-ligne.db");
-                echange::exporter(&locale, &donnees.join("images"), &copie)?;
+                let locale = Base::ouvrir(&emplacement.base())?;
+                let copie = emplacement.dossier().join("copie-vers-en-ligne.db");
+                echange::exporter(&locale, &emplacement.images(), &copie)?;
                 let bilan = Import::preparer(base, &copie)
                     .and_then(|import| import.fusionner(base, &images, Mode::Ajouter));
                 // Un reste de copie ne gêne pas : la prochaine le remplacera.
@@ -687,6 +830,8 @@ impl Application {
             }
             Action::ReglerConnexion => self.regler_connexion(),
             Action::UtiliserBaseLocale => self.utiliser_base_locale(),
+            Action::UtiliserBaseEnLigne => self.utiliser_base_en_ligne(),
+            Action::ChoisirDossier => self.choisir_dossier(fenetre),
             Action::Quitter => {
                 self.fermeture_confirmee = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -736,7 +881,7 @@ impl Application {
             .save_file();
         let Some(fichier) = choix else { return };
         // Vérifié ici aussi, car la base en ligne ne sait rien de ce fichier.
-        if est_le_meme_fichier(&fichier, &self.donnees.join("wiki.db")) {
+        if est_le_meme_fichier(&fichier, &self.emplacement.base()) {
             self.retenir_erreur::<()>(Err(Erreur::FichierDuWiki));
             return;
         }
@@ -758,7 +903,8 @@ impl Application {
     }
 
     fn importer(&mut self, import: Box<Import>, mode: Mode) {
-        let (images, sauvegardes) = (self.images.clone(), self.sauvegardes.clone());
+        let images = self.images.clone();
+        let sauvegardes = self.emplacement.dossier().join("sauvegardes");
         self.lancer_avec_base(
             "Import en cours…",
             move |base| {
@@ -1044,6 +1190,27 @@ impl Application {
             {
                 self.erreur = None;
                 self.utiliser_base_locale();
+            }
+        });
+    }
+
+    fn introuvable(&mut self, ui: &mut Ui, fenetre: &eframe::Frame) {
+        ui.add_space(60.0);
+        ui.vertical_centered(|ui| {
+            ui.heading("Le wiki de ce PC ne s'ouvre pas");
+            ui.label(self.emplacement.dossier().display().to_string());
+            ui.add_space(10.0);
+            if ui.add(bouton_principal(ui, "Réessayer")).clicked() {
+                self.erreur = None;
+                self.utiliser_base_locale();
+            }
+            if ui.button("Choisir un autre dossier…").clicked() {
+                self.erreur = None;
+                self.choisir_dossier(fenetre);
+            }
+            if self.choix.en_ligne && ui.button("Revenir à la base en ligne").clicked() {
+                self.vue = Vue::Deconnectee;
+                self.reconnecter();
             }
         });
     }
@@ -1459,6 +1626,7 @@ impl Application {
             Importer(Mode),
             Connecter,
             Copier,
+            ChangerDossier(Remplissage),
         }
 
         if let Some(tache) = &self.tache {
@@ -1481,29 +1649,50 @@ impl Application {
                 Dialogue::Parametres => {
                     ui.label(RichText::new("Paramètres").family(gras()).size(18.0));
                     ui.add_space(8.0);
+                    let en_ligne = self.base.est_en_ligne();
                     ui.horizontal(|ui| {
                         ui.label("Emplacement du wiki");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let fenetre_parametres = ui.layer_id();
-                            let en_ligne = self.base.est_en_ligne();
-                            ComboBox::from_id_salt("emplacement")
-                                .selected_text(if en_ligne {
-                                    "Base en ligne (MySQL)"
+                            let voulu = interrupteur(ui, ["Local", "MySQL"], en_ligne);
+                            if voulu != en_ligne {
+                                choix = Some(Choix::Demander(if voulu {
+                                    Action::UtiliserBaseEnLigne
                                 } else {
-                                    "Ce PC"
-                                })
-                                .width(200.0)
-                                .show_ui(ui, |ui| {
-                                    ui.ctx().set_sublayer(fenetre_parametres, ui.layer_id());
-                                    if ui.selectable_label(!en_ligne, "Ce PC").clicked() && en_ligne
-                                    {
-                                        choix = Some(Choix::Demander(Action::UtiliserBaseLocale));
-                                    }
-                                    let texte = "Base en ligne (MySQL)…";
-                                    if ui.selectable_label(en_ligne, texte).clicked() {
-                                        choix = Some(Choix::Demander(Action::ReglerConnexion));
-                                    }
-                                });
+                                    Action::UtiliserBaseLocale
+                                }));
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(if en_ligne { "Serveur" } else { "Dossier" });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if en_ligne {
+                                if ui.button("Modifier…").clicked() {
+                                    choix = Some(Choix::Demander(Action::ReglerConnexion));
+                                }
+                                let Reglages { serveur, base, .. } = &self.choix.reglages;
+                                ui.add(Label::new(format!("{base} sur {serveur}")).truncate());
+                                return;
+                            }
+                            if ui.button("Changer…").clicked() {
+                                choix = Some(Choix::Demander(Action::ChoisirDossier));
+                            }
+                            let dossier = self.emplacement.dossier();
+                            let lien = RichText::new(dossier.display().to_string())
+                                .color(ui.visuals().hyperlink_color);
+                            let lien = ui
+                                .add(
+                                    Label::new(lien)
+                                        .truncate()
+                                        .selectable(false)
+                                        .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Ouvrir ce dossier");
+                            if lien.clicked() {
+                                emplacement::montrer(dossier);
+                            }
                         });
                     });
                     ui.add_space(4.0);
@@ -1566,6 +1755,56 @@ impl Application {
                             choix = Some(Choix::Copier);
                         }
                         if ui.button("Commencer avec une base vide").clicked() {
+                            choix = Some(Choix::Rester);
+                        }
+                    });
+                }
+                Dialogue::ChangerDossier { dossier, pages } => {
+                    let source = !matches!(self.vue, Vue::Introuvable);
+                    let titre = "Utiliser ce dossier ?";
+                    ui.label(RichText::new(titre).family(gras()).size(18.0));
+                    ui.add(Label::new(dossier.display().to_string()).wrap());
+                    ui.add_space(8.0);
+                    match pages {
+                        Some(n) => {
+                            let pages = accorder(*n as usize, "page", "pages");
+                            ui.label(format!("Ce dossier contient déjà un wiki de {pages}."));
+                            if source {
+                                ui.label(
+                                    "Vous pouvez l'ouvrir tel quel, ou le remplacer par une copie \
+                                     de votre wiki actuel. Il sera alors d'abord sauvegardé dans \
+                                     son dossier « sauvegardes ».",
+                                );
+                            }
+                        }
+                        None if source => {
+                            ui.label(
+                                "Vos pages, vos images et vos sauvegardes y seront copiées. Rien \
+                                 ne sera supprimé du dossier actuel.",
+                            );
+                        }
+                        None => {
+                            ui.label("Il ne contient pas de wiki : un nouveau, vide, y sera créé.");
+                        }
+                    }
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let (principal, remplissage) = match pages {
+                            Some(_) => ("Ouvrir ce wiki", Remplissage::Garder),
+                            None if source => ("Copier et utiliser", Remplissage::Copier),
+                            None => ("Créer un wiki vide", Remplissage::Garder),
+                        };
+                        if ui.add(bouton_principal(ui, principal)).clicked() {
+                            choix = Some(Choix::ChangerDossier(remplissage));
+                        }
+                        let rouge = ui.visuals().error_fg_color;
+                        if pages.is_some()
+                            && source
+                            && ui.button(RichText::new("Remplacer").color(rouge)).clicked()
+                        {
+                            choix = Some(Choix::ChangerDossier(Remplissage::Copier));
+                        }
+                        if ui.button("Annuler").clicked() {
                             choix = Some(Choix::Rester);
                         }
                     });
@@ -1634,7 +1873,7 @@ impl Application {
                         ui.label(
                             RichText::new(
                                 "Dans les deux cas, votre wiki actuel est d'abord sauvegardé \
-                                 dans le dossier « donnees/sauvegardes ».",
+                                 dans le dossier « sauvegardes ».",
                             )
                             .weak(),
                         );
@@ -1698,6 +1937,11 @@ impl Application {
                 }
             }
             Choix::Copier => self.copier_vers_en_ligne(),
+            Choix::ChangerDossier(remplissage) => {
+                if let Some(Dialogue::ChangerDossier { dossier, .. }) = dialogue {
+                    self.changer_dossier(dossier, remplissage);
+                }
+            }
             Choix::Importer(mode) => {
                 if let Some(Dialogue::Importer(import)) = dialogue {
                     self.importer(import, mode);
@@ -1731,7 +1975,7 @@ impl eframe::App for Application {
 
         let fond = ui.visuals().panel_fill;
         // Sans base, il n'y a rien à chercher ni à créer.
-        if !matches!(self.vue, Vue::Deconnectee) {
+        if !matches!(self.vue, Vue::Deconnectee | Vue::Introuvable) {
             Panel::top("haut")
                 .frame(Frame::new().fill(fond).inner_margin(Margin::symmetric(16, 10)))
                 .show(ui, |ui| {
@@ -1763,6 +2007,7 @@ impl eframe::App for Application {
                     Vue::Edition(_) => self.edition(ui, &mut actions),
                     Vue::Historique(_) => self.historique(ui, &mut actions),
                     Vue::Deconnectee => self.deconnectee(ui),
+                    Vue::Introuvable => self.introuvable(ui, fenetre),
                 }
             });
 
@@ -1880,6 +2125,53 @@ fn enumerer(noms: &[String]) -> String {
 fn bouton_principal(ui: &Ui, texte: &str) -> Button<'static> {
     let selection = ui.visuals().selection;
     Button::new(RichText::new(texte).color(selection.stroke.color)).fill(selection.bg_fill)
+}
+
+/// Interrupteur entre deux choix, `droite` indiquant celui en place. Renvoie
+/// celui que l'utilisateur veut.
+fn interrupteur(ui: &mut Ui, noms: [&str; 2], droite: bool) -> bool {
+    let (cadre, reponse) = ui.allocate_exact_size(egui::vec2(200.0, 30.0), Sense::click());
+    reponse.widget_info(|| {
+        let nom = noms[usize::from(droite)];
+        egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), droite, nom)
+    });
+    let voulu = if !reponse.clicked() {
+        droite
+    } else if let Some(position) = reponse.interact_pointer_pos() {
+        position.x > cadre.center().x
+    } else {
+        // Au clavier.
+        !droite
+    };
+
+    let place = ui.ctx().animate_bool_responsive(reponse.id, droite);
+    let visuels = ui.visuals();
+    let contour = if reponse.hovered() || reponse.has_focus() {
+        visuels.selection.bg_fill
+    } else {
+        visuels.widgets.noninteractive.bg_stroke.color
+    };
+    let rayon = cadre.height() / 2.0;
+    ui.painter().rect(
+        cadre,
+        rayon,
+        visuels.text_edit_bg_color(),
+        egui::Stroke::new(1.0, contour),
+        egui::StrokeKind::Inside,
+    );
+    let moitie = egui::vec2(cadre.width() / 2.0, cadre.height());
+    let bouton = egui::Rect::from_min_size(cadre.min + egui::vec2(place * moitie.x, 0.0), moitie);
+    ui.painter().rect_filled(bouton.shrink(3.0), rayon - 3.0, visuels.selection.bg_fill);
+    for (rang, nom) in noms.into_iter().enumerate() {
+        let centre = cadre.min + egui::vec2((rang as f32 + 0.5) * moitie.x, moitie.y / 2.0);
+        let allume = if rang == 0 { 1.0 - place } else { place };
+        let couleur =
+            visuels.weak_text_color().lerp_to_gamma(visuels.selection.stroke.color, allume);
+        let police = egui::TextStyle::Button.resolve(ui.style());
+        ui.painter().text(centre, egui::Align2::CENTER_CENTER, nom, police, couleur);
+    }
+    reponse.on_hover_cursor(CursorIcon::PointingHand);
+    voulu
 }
 
 fn titre_de_section(ui: &mut Ui, texte: &str) {

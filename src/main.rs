@@ -6,12 +6,13 @@ mod application;
 mod base;
 mod calendrier;
 mod connexion;
+mod emplacement;
 mod images;
 mod markdown;
 mod outils;
 mod texte;
 
-use std::{error::Error, path::PathBuf};
+use std::error::Error;
 
 use eframe::egui;
 
@@ -25,19 +26,12 @@ fn main() {
 }
 
 fn lancer() -> Result<(), Box<dyn Error>> {
-    let donnees = dossier_donnees()?;
-    let images = donnees.join("images");
-    std::fs::create_dir_all(&images).map_err(|e| {
-        format!(
-            "Impossible d'écrire dans le dossier :\n{}\n\n{e}\n\n\
-             Placez l'application dans un dossier où vous pouvez écrire, \
-             par exemple Documents ou une clé USB.",
-            donnees.display()
-        )
-    })?;
-    let chemin = donnees.join("wiki.db");
-    let base = base::Base::ouvrir(&chemin)
-        .map_err(|e| format!("Impossible d'ouvrir {} :\n\n{e}", chemin.display()))?;
+    // Rien n'est écrit ailleurs, et aucun droit d'administrateur n'est demandé.
+    let reglages = std::env::home_dir()
+        .ok_or("Impossible de trouver le dossier de l'utilisateur.")?
+        .join(emplacement::NOM_DOSSIER);
+    let ancien = std::env::current_exe()?.with_file_name("donnees");
+    let emplacement = emplacement::Emplacement::lire(reglages, ancien)?;
 
     let icone = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icone.png"))?;
     let options = eframe::NativeOptions {
@@ -57,16 +51,10 @@ fn lancer() -> Result<(), Box<dyn Error>> {
         Box::new(|cc| {
             apparence::installer(&cc.egui_ctx);
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            Ok(Box::new(application::Application::new(base, donnees, &cc.egui_ctx)))
+            Ok(Box::new(application::Application::new(emplacement, &cc.egui_ctx)?))
         }),
     )
     .map_err(|e| format!("Impossible d'ouvrir la fenêtre :\n\n{e}").into())
-}
-
-/// Tout est rangé à côté de l'exécutable, rien ailleurs sur le PC.
-fn dossier_donnees() -> std::io::Result<PathBuf> {
-    let exe = std::env::current_exe()?;
-    Ok(exe.with_file_name("donnees"))
 }
 
 #[cfg(windows)]

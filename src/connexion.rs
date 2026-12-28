@@ -1,4 +1,4 @@
-//! Choix de la base, gardé dans `donnees/connexion.json`.
+//! Choix de la base, gardé dans `connexion.json`.
 
 use std::{fs, io, path::Path};
 
@@ -26,8 +26,8 @@ impl Choix {
         Self { en_ligne: true, reglages, mot_de_passe }
     }
 
-    pub fn lire(donnees: &Path) -> Resultat<Self> {
-        let chemin = donnees.join(FICHIER);
+    pub fn lire(reglages: &Path) -> Resultat<Self> {
+        let chemin = reglages.join(FICHIER);
         let texte = match fs::read_to_string(&chemin) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             texte => texte,
@@ -37,8 +37,8 @@ impl Choix {
             .map_err(|e| Erreur::Fichier(chemin, e))
     }
 
-    pub fn ecrire(&self, donnees: &Path) -> Resultat<()> {
-        let chemin = donnees.join(FICHIER);
+    pub fn ecrire(&self, reglages: &Path) -> Resultat<()> {
+        let chemin = reglages.join(FICHIER);
         let texte = serde_json::to_string_pretty(self)
             .map_err(|e| Erreur::Fichier(chemin.clone(), e.into()))?;
         ecrire(&chemin, texte.as_bytes())

@@ -97,6 +97,10 @@ pub enum Erreur {
     FichierInvalide,
     /// L'export écraserait la base en cours d'utilisation.
     FichierDuWiki,
+    /// Le dossier choisi pour la base de ce PC ne la contient plus.
+    WikiIntrouvable(PathBuf),
+    /// Le wiki serait copié dans son propre dossier.
+    DossierDuWiki,
     /// Le fichier choisi n'est pas une image que les pages savent afficher.
     ImageInvalide(String),
     ImageTropGrande {
@@ -139,6 +143,20 @@ impl fmt::Display for Erreur {
                     f,
                     "Ce fichier est la base que l'application garde sur ce PC. Choisissez-en un \
                      autre."
+                )
+            }
+            Self::WikiIntrouvable(dossier) => {
+                write!(
+                    f,
+                    "Le wiki n'est plus dans {}. S'il se trouve sur une clé USB ou un autre \
+                     disque, branchez-le, puis réessayez.",
+                    dossier.display()
+                )
+            }
+            Self::DossierDuWiki => {
+                write!(
+                    f,
+                    "Ce dossier fait partie du wiki. Choisissez-en un autre, en dehors de lui."
                 )
             }
             Self::ImageInvalide(nom) => {
