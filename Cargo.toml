@@ -1,6 +1,6 @@
 [package]
 name = "wiki-forum"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Wiki personnel portable pour Windows 11"
@@ -22,7 +22,7 @@ image = { version = "0.25", default-features = false, features = ["gif", "jpeg",
 pulldown-cmark = { version = "0.13", default-features = false }
 # xdg-portal ne sert qu'au développement sous Linux.
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "chrono"] }
 tempfile = "3"
 unicode-normalization = "0.1"
 

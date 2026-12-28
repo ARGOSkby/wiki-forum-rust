@@ -4,6 +4,7 @@
 mod apparence;
 mod application;
 mod base;
+mod calendrier;
 mod markdown;
 mod outils;
 mod texte;
