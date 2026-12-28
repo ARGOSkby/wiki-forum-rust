@@ -4244,7 +4244,7 @@ dependencies = [
 
 [[package]]
 name = "wiki-forum"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "chrono",
  "eframe",

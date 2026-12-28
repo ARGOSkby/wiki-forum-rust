@@ -13,7 +13,7 @@ se trouve dans `C:\Utilisateurs\<nom>\Wiki Forum` :
 - `wiki.db` contient toutes les pages ;
 - `images` contient les images affichées dans les pages ;
 - `sauvegardes` reçoit une copie du wiki avant chaque import ;
-- `emplacement.json` et `connexion.json` sont les réglages.
+- `emplacement.json`, `connexion.json` et `couleurs.json` sont les réglages.
 
 Le wiki peut aussi se trouver dans une base MySQL sur un serveur : voir « Base en
 ligne ». Sans ce choix, l'application ne se connecte à rien.
@@ -82,6 +82,18 @@ arrière.
 Aucune version n'est supprimée automatiquement. L'historique disparaît quand on
 supprime la page, et suit les pages dans les exports et les imports. Il ne garde
 pas les images, seulement le texte.
+
+## Changer les couleurs
+
+Dans « Paramètres », « Personnaliser… » permet de choisir la couleur des boutons,
+de la barre du haut et du panneau de gauche, du fond des pages, des champs de
+saisie, du texte et des liens. L'interface change en même temps, et le choix est
+gardé tout de suite. Une couleur se choisit à la souris ou avec son code, comme
+`#90d1ff`. « Rétablir » remet la couleur d'origine de l'élément, et « Tout
+rétablir » celles de tous les éléments.
+
+L'application suit le thème clair ou sombre de Windows, et chacun des deux a ses
+propres couleurs. Elles restent sur ce PC : l'export du wiki ne les contient pas.
 
 ## Changer de dossier
 
@@ -204,7 +216,8 @@ crée la release avec un `.zip` qui contient seulement cet exécutable.
 | `src/calendrier.rs` | Dates en français et choix d'un jour |
 | `src/outils.rs` | Barres d'outils Markdown de l'éditeur |
 | `src/images.rs` | Copie des images choisies dans l'éditeur |
-| `src/apparence.rs` | Polices et couleurs |
+| `src/apparence.rs` | Polices et couleurs d'origine |
+| `src/couleurs.rs` | Couleurs choisies par l'utilisateur |
 | `src/texte.rs` | Comparaison sans casse ni accents |
 
 Le schéma existe en deux versions, pour SQLite dans `src/base.rs` et pour MySQL

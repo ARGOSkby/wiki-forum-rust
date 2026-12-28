@@ -6,6 +6,7 @@ mod application;
 mod base;
 mod calendrier;
 mod connexion;
+mod couleurs;
 mod emplacement;
 mod images;
 mod markdown;
