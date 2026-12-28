@@ -1,7 +1,7 @@
 //! Interface de l'application.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -41,6 +41,8 @@ enum Vue {
 struct Lecture {
     page: Page,
     document: Document,
+    /// Id et titre des pages qui contiennent un lien vers celle-ci.
+    renvois: Vec<(i64, String)>,
 }
 
 struct Editeur {
@@ -93,6 +95,12 @@ impl Editeur {
             jour: Some(jour),
             ..Self::nouveau(String::new())
         };
+        editeur.origine = editeur.saisie();
+        editeur
+    }
+
+    fn titree(titre: String) -> Self {
+        let mut editeur = Self { titre, ..Self::nouveau(String::new()) };
         editeur.origine = editeur.saisie();
         editeur
     }
@@ -152,6 +160,8 @@ enum Action {
     Ouvrir(i64),
     /// Ouvrir la page journalière de ce jour, ou la créer.
     OuvrirJour(NaiveDate),
+    /// Ouvrir la page qui porte ce titre, ou la créer.
+    OuvrirTitre(String),
     Creer,
     Modifier(i64),
     Supprimer(i64),
@@ -188,6 +198,8 @@ pub struct Application {
     nombres: Nombres,
     /// Jours qui ont déjà une page journalière.
     jours: BTreeSet<NaiveDate>,
+    /// Clés des titres de toutes les pages, pour les liens entre elles.
+    titres: HashSet<String>,
     /// Dernier ordre choisi pour les pages journalières.
     ordre: Ordre,
     dialogue: Option<Dialogue>,
@@ -208,6 +220,7 @@ impl Application {
             tags: Vec::new(),
             nombres: Nombres::default(),
             jours: BTreeSet::new(),
+            titres: HashSet::new(),
             ordre: Ordre::default(),
             dialogue: None,
             erreur: None,
@@ -228,6 +241,7 @@ impl Application {
         self.tags = self.base.tags()?;
         self.nombres = self.base.compter()?;
         self.jours = self.base.jours()?;
+        self.titres = self.base.cles()?;
         // Une catégorie ou un tag disparaît avec sa dernière page.
         if let FiltreCategorie::Une(id) = self.filtre.categorie
             && !self.categories.iter().any(|(c, _)| c.id == id)
@@ -282,6 +296,17 @@ impl Application {
                     None => {}
                 }
             }
+            Action::OuvrirTitre(titre) => {
+                let page = self.base.page_titree(&titre);
+                match self.retenir_erreur(page) {
+                    Some(Some(id)) => self.ouvrir(id),
+                    Some(None) => {
+                        self.editer(Editeur::titree(titre), ctx);
+                        ctx.memory_mut(|m| m.request_focus(Id::unique(CONTENU)));
+                    }
+                    None => {}
+                }
+            }
             Action::Creer => {
                 // Reprend la catégorie que l'utilisateur est en train de consulter.
                 let categorie = match self.filtre.categorie {
@@ -331,8 +356,10 @@ impl Application {
     fn ouvrir(&mut self, id: i64) {
         let page = self.base.lire(id);
         if let Some(page) = self.retenir_erreur(page) {
+            let renvois = self.base.renvois(&page);
+            let renvois = self.retenir_erreur(renvois).unwrap_or_default();
             let document = Document::analyser(&page.contenu);
-            self.vue = Vue::Lecture(Box::new(Lecture { page, document }));
+            self.vue = Vue::Lecture(Box::new(Lecture { page, document, renvois }));
         }
     }
 
@@ -574,7 +601,7 @@ impl Application {
 
     fn lecture(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let Vue::Lecture(lecture) = &self.vue else { return };
-        let Lecture { page, document } = &**lecture;
+        let Lecture { page, document, renvois } = &**lecture;
         let mut supprimer = false;
 
         ScrollArea::vertical().id_salt(page.id).auto_shrink(false).show(ui, |ui| {
@@ -640,7 +667,18 @@ impl Application {
                 if document.est_vide() {
                     ui.label(RichText::new("Cette page est vide.").weak().italics());
                 }
-                document.afficher(ui, &self.images);
+                let choisie = document.afficher(ui, &self.images, &self.titres);
+                actions.extend(choisie.map(Action::OuvrirTitre));
+                if !renvois.is_empty() {
+                    ui.add_space(28.0);
+                    ui.separator();
+                    titre_de_section(ui, "Pages qui renvoient ici");
+                    for (id, titre) in renvois {
+                        if ui.link(titre).clicked() {
+                            actions.push(Action::Ouvrir(*id));
+                        }
+                    }
+                }
                 ui.add_space(40.0);
             });
         });
@@ -761,7 +799,8 @@ impl Application {
                         if editeur.document.est_vide() {
                             ui.label(RichText::new("L'aperçu s'affichera ici.").weak().italics());
                         }
-                        editeur.document.afficher(ui, &self.images);
+                        let choisie = editeur.document.afficher(ui, &self.images, &self.titres);
+                        actions.extend(choisie.map(Action::OuvrirTitre));
                     });
                 });
         }
@@ -799,8 +838,10 @@ impl Application {
                     editeur.curseur = nouveau_curseur.or(affiche).or(avant);
                     let Some(curseur) = editeur.curseur else { return };
                     match outil {
-                        // Il reste à écrire l'adresse ou le tableau.
-                        Some(Outil::Lien | Outil::Tableau) => editeur.barre_flottante = None,
+                        // Il reste à écrire l'adresse, le titre ou le tableau.
+                        Some(Outil::Lien | Outil::LienPage | Outil::Tableau) => {
+                            editeur.barre_flottante = None
+                        }
                         Some(_) => {}
                         None if sortie.response.drag_stopped() || sortie.response.clicked() => {
                             editeur.barre_flottante = Some(place(curseur).center().x);
