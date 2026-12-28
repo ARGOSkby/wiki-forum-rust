@@ -40,6 +40,9 @@ pub struct Emplacement {
     /// Dossier `donnees` à côté de l'exécutable, utilisé jusqu'à la version 0.7.
     ancien: PathBuf,
     reglage: Reglage,
+    /// `emplacement.json` existe, mais ne peut pas être lu : le wiki est
+    /// peut-être ailleurs, et seul l'utilisateur peut le dire.
+    illisible: bool,
 }
 
 /// Comment remplir le dossier choisi.
@@ -54,18 +57,20 @@ pub enum Remplissage {
 impl Emplacement {
     pub fn lire(reglages: PathBuf, ancien: PathBuf) -> Resultat<Self> {
         let chemin = reglages.join(FICHIER);
-        let reglage = match fs::read_to_string(&chemin) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Reglage::default(),
-            texte => texte
-                .and_then(|texte| Ok(serde_json::from_str(&texte)?))
-                .map_err(|e| Erreur::Fichier(chemin, e))?,
+        let lu = match fs::read_to_string(&chemin) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Reglage::default()),
+            texte => texte.ok().and_then(|texte| serde_json::from_str(&texte).ok()),
         };
-        let emplacement = Self { reglages, ancien, reglage };
+        let illisible = lu.is_none();
+        // Ce fichier n'est écrit qu'une fois l'ancien wiki repris.
+        let reglage = lu.unwrap_or(Reglage { dossier: None, ancien_repris: true });
+        let emplacement = Self { reglages, ancien, reglage, illisible };
         emplacement.reprendre_connexion()?;
         Ok(emplacement)
     }
 
-    /// Dossier des réglages, qui ne change jamais.
+    /// Dossier des réglages, qui ne change jamais. C'est aussi le dossier par défaut
+    /// de la base.
     pub fn reglages(&self) -> &Path {
         &self.reglages
     }
@@ -73,6 +78,11 @@ impl Emplacement {
     /// Dossier de la base de ce PC, de ses images et de ses sauvegardes.
     pub fn dossier(&self) -> &Path {
         self.reglage.dossier.as_ref().unwrap_or(&self.reglages)
+    }
+
+    /// Vrai si le dossier choisi est inconnu, car son réglage est abîmé.
+    pub fn est_illisible(&self) -> bool {
+        self.illisible
     }
 
     pub fn base(&self) -> PathBuf {
@@ -86,6 +96,9 @@ impl Emplacement {
     /// Ouvre la base. Si la version précédente en a laissé une à côté de
     /// l'exécutable, elle est d'abord copiée : son dossier est alors renvoyé.
     pub fn ouvrir(&mut self) -> Resultat<(Base, Option<PathBuf>)> {
+        if self.illisible {
+            return Err(Erreur::EmplacementIllisible(self.reglages.join(FICHIER)));
+        }
         let repris = self.reprendre_ancien()?;
         // Un dossier choisi peut être absent, par exemple sur une clé USB
         // débranchée : un wiki vide à sa place ferait croire à une perte.
@@ -123,7 +136,7 @@ impl Emplacement {
         } else {
             choisi.join(NOM_DOSSIER)
         };
-        if meme_dossier(&destination, self.dossier()) {
+        if !self.illisible && meme_dossier(&destination, self.dossier()) {
             return Ok(None);
         }
         // Le wiki se copierait dans lui-même.
@@ -143,6 +156,7 @@ impl Emplacement {
             .map_err(|e| Erreur::Fichier(chemin.clone(), e.into()))?;
         ecrire(&chemin, texte.as_bytes())?;
         self.reglage = reglage;
+        self.illisible = false;
         Ok(())
     }
 
@@ -410,10 +424,30 @@ mod tests {
         assert!(emplacement.changer(&pc.chemin("fichier"), Remplissage::Copier).is_err());
         assert_eq!(emplacement.dossier(), pc.chemin(NOM_DOSSIER));
         assert_eq!(pc.lancer().dossier(), pc.chemin(NOM_DOSSIER));
+    }
 
-        // Des réglages illisibles ne ramènent pas au dossier par défaut.
-        fs::write(pc.chemin(NOM_DOSSIER).join(FICHIER), "{").unwrap();
-        assert!(Emplacement::lire(pc.chemin(NOM_DOSSIER), pc.chemin("donnees")).is_err());
+    #[test]
+    fn reglage_abime() {
+        let pc = Pc::nouveau();
+        pc.wiki(NOM_DOSSIER, "Une");
+        pc.wiki("ailleurs", "Deux");
+        pc.wiki("donnees", "Ancienne");
+        let defaut = pc.chemin(NOM_DOSSIER);
+        for (contenu, dossier, titre) in [
+            (&b"{"[..], "ailleurs", "Deux"),
+            (b"\0\0", NOM_DOSSIER, "Une"),
+            (b"\xff", "ailleurs", "Deux"),
+        ] {
+            fs::write(defaut.join(FICHIER), contenu).unwrap();
+            let mut emplacement = pc.lancer();
+            // Ne ramène pas de lui-même au dossier par défaut.
+            assert!(matches!(emplacement.ouvrir(), Err(Erreur::EmplacementIllisible(_))));
+            assert_eq!(fs::read(defaut.join(FICHIER)).unwrap(), contenu);
+
+            let choisi = emplacement.destination(&pc.chemin(dossier)).unwrap().unwrap();
+            assert!(contient(&emplacement.changer(&choisi, Remplissage::Garder).unwrap(), titre));
+            assert!(contient(&pc.lancer().ouvrir().unwrap().0, titre));
+        }
     }
 
     #[test]

@@ -10,9 +10,10 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText,
+    self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Layout, Margin, RichText,
     Stroke, TextStyle, Ui, vec2,
 };
+use image::ImageReader;
 use pulldown_cmark::{Alignment, Event, LinkType, Options, Parser, Tag, TagEnd};
 
 use crate::{
@@ -118,16 +119,24 @@ pub fn pages_liees(source: &str) -> HashSet<String> {
 /// `None` s'il n'y en a pas, ou si ce titre ne peut pas s'écrire dans un lien,
 /// par exemple parce qu'il contient « | ».
 pub fn renommer_liens(source: &str, ancienne: &str, titre: &str) -> Option<String> {
+    corriger_liens(source, |cle| (cle == ancienne).then_some(titre))
+}
+
+/// Comme [`renommer_liens`], pour plusieurs pages à la fois : `nouveau` donne le
+/// nouveau titre d'une page d'après son ancienne clé, s'il a changé.
+pub fn corriger_liens<'a>(
+    source: &str,
+    nouveau: impl Fn(&str) -> Option<&'a str>,
+) -> Option<String> {
     let (places, mut cles): (Vec<_>, Vec<_>) = liens_de_pages(source).unzip();
-    let nouvelle = cle(titre);
-    // Sinon, son « ] » final se confondrait avec la fin du lien.
-    let espace = if titre.ends_with(']') { " " } else { "" };
     let mut texte = source.to_owned();
     // Depuis la fin, pour ne pas décaler les liens qui restent à corriger.
-    for (place, cle) in places.into_iter().zip(&mut cles).rev() {
-        if cle == ancienne {
+    for (place, cle_du_lien) in places.into_iter().zip(&mut cles).rev() {
+        if let Some(titre) = nouveau(cle_du_lien) {
+            // Sinon, son « ] » final se confondrait avec la fin du lien.
+            let espace = if titre.ends_with(']') { " " } else { "" };
             texte.replace_range(place, &format!("{titre}{espace}"));
-            cle.clone_from(&nouvelle);
+            *cle_du_lien = cle(titre);
         }
     }
     (texte != source && liens_de_pages(&texte).map(|(_, cle)| cle).eq(cles)).then_some(texte)
@@ -141,6 +150,69 @@ pub fn images(source: &str) -> BTreeSet<String> {
             _ => None,
         })
         .collect()
+}
+
+/// Position de chaque image dans le texte, et son adresse.
+fn adresses_d_images(source: &str) -> Vec<(Range<usize>, String)> {
+    evenements(source)
+        .into_offset_iter()
+        .filter_map(|(evenement, place)| match evenement {
+            Event::Start(Tag::Image { dest_url, .. }) => Some((place, dest_url.into_string())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Remplace le nom des images du wiki qui en ont changé, donné par `nouveau`.
+/// Renvoie aussi vrai si une adresse n'a pas pu être corrigée, par exemple parce
+/// qu'elle est écrite ailleurs dans le texte (`![x][note]`).
+pub fn corriger_images(source: &str, nouveau: impl Fn(&str) -> Option<String>) -> (String, bool) {
+    let mut texte = source.to_owned();
+    let mut reste = false;
+    let mut images = adresses_d_images(source);
+    let mut attendues: Vec<String> = images.iter().map(|(_, adresse)| adresse.clone()).collect();
+    for rang in (0..images.len()).rev() {
+        let (place, adresse) = images[rang].clone();
+        let Some(nom) = nom_image(&adresse).and_then(|nom| nouveau(&nom)) else { continue };
+        let nom = nom.replace(' ', "%20");
+        attendues[rang].clone_from(&nom);
+        // La description ou le titre peuvent contenir la même chose que
+        // l'adresse : seul le bon remplacement change la bonne image.
+        let corrige = texte[place.clone()].match_indices(&*adresse).find_map(|(debut, _)| {
+            let debut = place.start + debut;
+            let mut essai = texte.clone();
+            essai.replace_range(debut..debut + adresse.len(), &nom);
+            let obtenues = adresses_d_images(&essai);
+            let juste = obtenues.iter().map(|(_, adresse)| adresse).eq(&attendues);
+            juste.then_some((essai, obtenues))
+        });
+        match corrige {
+            // Les positions ont pu changer, si une image en contient une autre.
+            Some((corrige, places)) => (texte, images) = (corrige, places),
+            None => {
+                attendues[rang] = adresse;
+                reste = true;
+            }
+        }
+    }
+    (texte, reste)
+}
+
+/// Le texte où les liens entre pages et les images sont réduits à ce qu'ils
+/// désignent, après `simplifier`. Sert seulement à comparer deux pages.
+pub fn forme_comparable(source: &str, simplifier: impl Fn(&str) -> String) -> String {
+    let mut texte = source.to_owned();
+    for (place, cle) in liens_de_pages(source).collect::<Vec<_>>().into_iter().rev() {
+        texte.replace_range(place, &simplifier(&cle));
+    }
+    for rang in (0..adresses_d_images(&texte).len()).rev() {
+        let images = adresses_d_images(&texte);
+        let Some((place, adresse)) = images.get(rang) else { continue };
+        let Some(nom) = nom_image(adresse) else { continue };
+        let image = texte[place.clone()].replace(adresse, &simplifier(&nom)).to_lowercase();
+        texte.replace_range(place.clone(), &image);
+    }
+    texte
 }
 
 fn est_en_ligne(fin: TagEnd) -> bool {
@@ -514,6 +586,24 @@ fn chemin_image(source: &str, images: &Path) -> Option<PathBuf> {
     nom_image(source).map(|nom| images.join(nom)).filter(|chemin| chemin.is_file())
 }
 
+/// Dimensions de l'image si elle dépasse ce que la carte graphique accepte :
+/// l'afficher arrêterait l'application. Elles ne sont lues qu'une fois, tant que
+/// le fichier ne change pas.
+fn trop_grande(ui: &Ui, chemin: &Path) -> Option<(u32, u32)> {
+    let infos = std::fs::metadata(chemin).ok()?;
+    let id = Id::unique(("dimensions", chemin, infos.modified().ok(), infos.len()));
+    let dimensions = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| {
+        // D'après le contenu, comme egui, car l'extension est parfois fausse.
+        // Une image illisible est laissée à egui, qui affiche l'erreur.
+        let lecteur = ImageReader::open(chemin).and_then(ImageReader::with_guessed_format);
+        let lues = lecteur.ok().and_then(|lecteur| lecteur.into_dimensions().ok());
+        ui.data_mut(|d| d.insert_temp(id, lues));
+        lues
+    });
+    let max = ui.input(|i| i.max_texture_side);
+    dimensions.filter(|(largeur, hauteur)| (*largeur).max(*hauteur) as usize > max)
+}
+
 /// Nom d'une image du wiki, avec des « / » entre les dossiers. `None` si elle
 /// se trouve ailleurs.
 fn nom_image(source: &str) -> Option<String> {
@@ -544,6 +634,11 @@ fn uri_fichier(chemin: &str) -> String {
 
 fn afficher_image(ui: &mut Ui, source: &str, description: &str, images: &Path) {
     match chemin_image(source, images) {
+        Some(chemin) if let Some((largeur, hauteur)) = trop_grande(ui, &chemin) => {
+            let texte = format!("[Image trop grande : {source}, {largeur} × {hauteur} pixels]");
+            ui.label(RichText::new(texte).weak().italics())
+                .on_hover_text("La carte graphique de ce PC ne peut pas l'afficher. Réduisez-la.");
+        }
         Some(chemin) => {
             ui.add(
                 egui::Image::from_uri(uri_fichier(&chemin.display().to_string()))
@@ -810,6 +905,69 @@ mod tests {
         for titre in ["Hiver | neige", "a]] b", "a [[b", "`"] {
             assert_eq!(renommer("[[Été]] `x`", titre), None, "{titre}");
         }
+    }
+
+    #[test]
+    fn plusieurs_liens_corriges_a_la_fois() {
+        let nouveau = |cle: &str| match cle {
+            "a" => Some("A (importée)"),
+            "a (importee)" => Some("A (importée) (importée)"),
+            _ => None,
+        };
+        assert_eq!(
+            corriger_liens("[[A]] [[A (importée)|x]] [[B]]", nouveau).unwrap(),
+            "[[A (importée)]] [[A (importée) (importée)|x]] [[B]]"
+        );
+        assert_eq!(corriger_liens("[[B]]", nouveau), None);
+    }
+
+    #[test]
+    fn images_corrigees() {
+        let nouveau = |nom: &str| {
+            let ancien = ["chat.png", "mon chat.png", "a/b.png"].contains(&&*nom.to_lowercase());
+            ancien
+                .then(|| nom.replace(".png", " (importée).png").replace(".PNG", " (importée).PNG"))
+        };
+        let corriger = |source: &str| corriger_images(source, nouveau);
+        assert_eq!(
+            corriger(
+                "![chat.png](chat.png \"chat.png\") é ![](Chat.PNG) ![](chien.png)\n\n\
+                 - ![](<mon chat.png>) ![x](mon%20chat.png) ![](./a/b.png)\n\n\
+                 `![](chat.png)` [lien](chat.png) ![](https://x.fr/chat.png)"
+            ),
+            (
+                "![chat.png](chat%20(importée).png \"chat.png\") é ![](Chat%20(importée).PNG) \
+                 ![](chien.png)\n\n- ![](<mon%20chat%20(importée).png>) \
+                 ![x](mon%20chat%20(importée).png) ![](a/b%20(importée).png)\n\n\
+                 `![](chat.png)` [lien](chat.png) ![](https://x.fr/chat.png)"
+                    .to_owned(),
+                false
+            )
+        );
+        assert_eq!(images(&corriger("![](chat.png)").0), ["chat (importée).png".into()].into());
+        // L'adresse est écrite plus loin : la page reste telle quelle.
+        let note = "![x][n] ![](chat.png)\n\n[n]: chat.png";
+        assert_eq!(
+            corriger(note),
+            ("![x][n] ![](chat%20(importée).png)\n\n[n]: chat.png".into(), true)
+        );
+    }
+
+    #[test]
+    fn image_trop_grande() {
+        let dossier = tempfile::tempdir().unwrap();
+        let chemin = dossier.path().join("a.png");
+        let ctx = egui::Context::default();
+        let essayer = |largeur| {
+            image::GrayImage::new(largeur, 1).save(&chemin).unwrap();
+            let entree = egui::RawInput { max_texture_side: Some(4096), ..Default::default() };
+            let mut resultat = None;
+            let mut sortie = ctx.run_ui(entree, |ui| resultat = trop_grande(ui, &chemin));
+            sortie.textures_delta.clear();
+            resultat
+        };
+        assert_eq!(essayer(4096), None);
+        assert_eq!(essayer(5000), Some((5000, 1)));
     }
 
     #[test]
