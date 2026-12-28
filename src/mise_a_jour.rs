@@ -1,6 +1,7 @@
-//! Recherche d'une nouvelle version sur GitHub, et remplacement de l'exécutable.
+//! Recherche des versions publiées sur GitHub, et remplacement de l'exécutable.
 
 use std::{
+    cmp::Reverse,
     fmt, fs,
     io::{self, Cursor, Read, Write},
     path::{Path, PathBuf},
@@ -10,7 +11,8 @@ use std::{
     time::Duration,
 };
 
-use serde::Deserialize;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use ureq::{
@@ -18,7 +20,14 @@ use ureq::{
     tls::{RootCerts, TlsConfig},
 };
 
+use crate::base;
+
 const DERNIERE: &str = "https://api.github.com/repos/ARGOSkby/wiki-forum-rust/releases/latest";
+const TOUTES: &str = "https://api.github.com/repos/ARGOSkby/wiki-forum-rust/releases?per_page=100";
+/// Les versions d'avant n'ont pas de bouton pour revenir à la dernière.
+const PREMIERE_AVEC_BOUTON: Numero = Numero([0, 10, 0]);
+/// Nombre de versions précédentes proposées.
+const PRECEDENTES_MAX: usize = 5;
 const EXECUTABLE: &str = "wiki-forum.exe";
 /// Bien plus que l'application : protège seulement la mémoire du PC.
 const TAILLE_MAX: u64 = 200 * 1024 * 1024;
@@ -35,7 +44,7 @@ pub enum Erreur {
     /// Le fichier reçu n'est pas celui que GitHub annonce.
     FichierAbime,
     Remplacement(PathBuf, io::Error),
-    /// La nouvelle version est en place, mais ne s'est pas lancée.
+    /// La version demandée est en place, mais ne s'est pas lancée.
     Relance(io::Error),
 }
 
@@ -54,7 +63,7 @@ impl fmt::Display for Erreur {
                  ({e})"
             ),
             Self::VersionInvalide => {
-                write!(f, "La dernière version publiée ne contient pas l'application attendue.")
+                write!(f, "La version publiée ne contient pas l'application attendue.")
             }
             Self::FichierAbime => write!(
                 f,
@@ -68,8 +77,8 @@ impl fmt::Display for Erreur {
             ),
             Self::Relance(e) => write!(
                 f,
-                "La mise à jour est installée, mais l'application n'a pas pu redémarrer. Fermez-la, \
-                 puis rouvrez-la. ({e})"
+                "La version demandée est installée, mais l'application n'a pas pu redémarrer. \
+                 Fermez-la, puis rouvrez-la. ({e})"
             ),
         }
     }
@@ -87,8 +96,8 @@ impl From<ureq::Error> for Erreur {
 
 type Resultat<T> = Result<T, Erreur>;
 
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub struct Numero([u32; 3]);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Numero(pub [u32; 3]);
 
 impl Numero {
     /// Lit « 1.2.3 » ou « v1.2.3 ».
@@ -110,10 +119,11 @@ impl fmt::Display for Numero {
     }
 }
 
-/// Une version plus récente que celle-ci.
+/// Une version de l'application, à télécharger.
 #[derive(Clone, Debug, PartialEq)]
-pub struct MiseAJour {
+pub struct VersionPubliee {
     pub version: Numero,
+    pub publiee_le: Option<DateTime<Utc>>,
     adresse: String,
     /// SHA-256 du `.zip`, en hexadécimal.
     empreinte: String,
@@ -123,6 +133,9 @@ pub struct MiseAJour {
 #[derive(Deserialize)]
 struct Publication {
     tag_name: String,
+    published_at: Option<String>,
+    #[serde(default)]
+    prerelease: bool,
     assets: Vec<Fichier>,
 }
 
@@ -134,36 +147,80 @@ struct Fichier {
 }
 
 /// Cherche une version plus récente. `None` si celle-ci est la dernière.
-pub fn chercher() -> Resultat<Option<MiseAJour>> {
+pub fn chercher() -> Resultat<Option<VersionPubliee>> {
     chercher_a(DERNIERE, Numero::actuel())
 }
 
-fn chercher_a(adresse: &str, actuelle: Numero) -> Resultat<Option<MiseAJour>> {
+fn chercher_a(adresse: &str, actuelle: Numero) -> Resultat<Option<VersionPubliee>> {
+    let publication: Publication = lire(adresse)?;
+    if publication.numero()? <= actuelle {
+        return Ok(None);
+    }
+    publication.version().map(Some)
+}
+
+/// Versions auxquelles on peut revenir, de la plus récente à la plus ancienne.
+/// Celles qui ne sauraient pas ouvrir le wiki actuel n'y sont pas.
+pub fn precedentes() -> Resultat<Vec<VersionPubliee>> {
+    let premiere = PREMIERE_AVEC_BOUTON.max(base::premiere_version_compatible());
+    precedentes_a(TOUTES, premiere, Numero::actuel())
+}
+
+fn precedentes_a(
+    adresse: &str,
+    premiere: Numero,
+    actuelle: Numero,
+) -> Resultat<Vec<VersionPubliee>> {
+    let publications: Vec<Publication> = lire(adresse)?;
+    // Une publication sans l'application attendue n'empêche pas de proposer les autres.
+    let mut versions: Vec<_> = publications
+        .into_iter()
+        .filter(|p| !p.prerelease)
+        .filter_map(|p| p.version().ok())
+        .filter(|v| premiere <= v.version && v.version < actuelle)
+        .collect();
+    versions.sort_by_key(|v| Reverse(v.version));
+    versions.truncate(PRECEDENTES_MAX);
+    Ok(versions)
+}
+
+fn lire<T: DeserializeOwned>(adresse: &str) -> Resultat<T> {
     let texte = client(Duration::from_secs(20))
         .get(adresse)
         .header("Accept", "application/vnd.github+json")
         .call()?
         .body_mut()
         .read_to_string()?;
-    let publication: Publication =
-        serde_json::from_str(&texte).map_err(|_| Erreur::VersionInvalide)?;
-    let version = Numero::lire(&publication.tag_name).ok_or(Erreur::VersionInvalide)?;
-    if version <= actuelle {
-        return Ok(None);
-    }
-    let nom = format!("wiki-forum-v{version}.zip");
-    let fichier =
-        publication.assets.into_iter().find(|f| f.name == nom).ok_or(Erreur::VersionInvalide)?;
-    let empreinte = fichier
-        .digest
-        .as_deref()
-        .and_then(|d| d.strip_prefix("sha256:"))
-        .ok_or(Erreur::VersionInvalide)?
-        .to_owned();
-    Ok(Some(MiseAJour { version, adresse: fichier.browser_download_url, empreinte }))
+    serde_json::from_str(&texte).map_err(|_| Erreur::VersionInvalide)
 }
 
-impl MiseAJour {
+impl Publication {
+    fn numero(&self) -> Resultat<Numero> {
+        Numero::lire(&self.tag_name).ok_or(Erreur::VersionInvalide)
+    }
+
+    fn version(self) -> Resultat<VersionPubliee> {
+        let version = self.numero()?;
+        let nom = format!("wiki-forum-v{version}.zip");
+        let fichier =
+            self.assets.into_iter().find(|f| f.name == nom).ok_or(Erreur::VersionInvalide)?;
+        let empreinte = fichier
+            .digest
+            .as_deref()
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .ok_or(Erreur::VersionInvalide)?
+            .to_owned();
+        let date = self.published_at.and_then(|d| DateTime::parse_from_rfc3339(&d).ok());
+        Ok(VersionPubliee {
+            version,
+            publiee_le: date.map(|d| d.to_utc()),
+            adresse: fichier.browser_download_url,
+            empreinte,
+        })
+    }
+}
+
+impl VersionPubliee {
     /// Télécharge cette version et la met à la place de `executable`, qui peut
     /// être en cours d'utilisation. En cas d'échec, il reste tel quel.
     pub fn installer(&self, executable: &Path) -> Resultat<()> {
@@ -282,17 +339,21 @@ mod tests {
         adresse
     }
 
-    fn publication(version: &str, fichier: &str) -> Vec<u8> {
+    fn publication(version: &str, fichier: &str) -> serde_json::Value {
         serde_json::json!({
             "tag_name": version,
+            "published_at": "2026-12-28T14:26:54Z",
+            "prerelease": false,
             "assets": [{
                 "name": fichier,
                 "browser_download_url": "https://exemple.fr/a.zip",
                 "digest": "sha256:abcd",
             }],
         })
-        .to_string()
-        .into_bytes()
+    }
+
+    fn corps(version: &str, fichier: &str) -> Vec<u8> {
+        publication(version, fichier).to_string().into_bytes()
     }
 
     fn archive(nom: &str, contenu: &[u8]) -> Vec<u8> {
@@ -302,10 +363,10 @@ mod tests {
         archive.finish().unwrap().into_inner()
     }
 
-    fn mise_a_jour(archive: Vec<u8>) -> MiseAJour {
+    fn mise_a_jour(archive: Vec<u8>) -> VersionPubliee {
         let empreinte = Sha256::digest(&archive).iter().map(|o| format!("{o:02x}")).collect();
         let version = Numero([1, 0, 0]);
-        MiseAJour { version, adresse: serveur("200 OK", archive), empreinte }
+        VersionPubliee { version, publiee_le: None, adresse: serveur("200 OK", archive), empreinte }
     }
 
     #[test]
@@ -321,21 +382,50 @@ mod tests {
     #[test]
     fn recherche() {
         let chercher = |statut, corps| chercher_a(&serveur(statut, corps), Numero([0, 9, 0]));
-        let trouvee = chercher("200 OK", publication("v0.10.0", "wiki-forum-v0.10.0.zip"));
+        let trouvee = chercher("200 OK", corps("v0.10.0", "wiki-forum-v0.10.0.zip"));
         let trouvee = trouvee.unwrap().unwrap();
         assert_eq!(trouvee.version, Numero([0, 10, 0]));
         assert_eq!((&*trouvee.adresse, &*trouvee.empreinte), ("https://exemple.fr/a.zip", "abcd"));
 
         for version in ["v0.9.0", "v0.8.1"] {
-            assert_eq!(chercher("200 OK", publication(version, "a.zip")).unwrap(), None);
+            assert_eq!(chercher("200 OK", corps(version, "a.zip")).unwrap(), None);
         }
-        let autre_fichier = chercher("200 OK", publication("v0.10.0", "a.zip"));
+        let autre_fichier = chercher("200 OK", corps("v0.10.0", "a.zip"));
         assert!(matches!(autre_fichier, Err(Erreur::VersionInvalide)));
         assert!(matches!(chercher("200 OK", b"?".into()), Err(Erreur::VersionInvalide)));
         assert!(matches!(chercher("404 Not Found", vec![]), Err(Erreur::AucuneVersion)));
         assert!(matches!(chercher("403 Forbidden", vec![]), Err(Erreur::TropDeDemandes)));
         let ferme = chercher_a("http://127.0.0.1:1/", Numero([0, 9, 0]));
         assert!(matches!(ferme, Err(Erreur::Reseau(_))));
+    }
+
+    #[test]
+    fn versions_precedentes() {
+        let (premiere, actuelle) = (Numero([0, 10, 0]), Numero([0, 12, 0]));
+        let chercher = |liste: Vec<serde_json::Value>| {
+            let corps = serde_json::Value::from(liste).to_string().into_bytes();
+            let versions = precedentes_a(&serveur("200 OK", corps), premiere, actuelle).unwrap();
+            versions.into_iter().map(|v| v.version.to_string()).collect::<Vec<_>>()
+        };
+        let normale = |v: &str| publication(&format!("v{v}"), &format!("wiki-forum-v{v}.zip"));
+
+        // Ni la version actuelle, ni les plus récentes, ni les trop anciennes.
+        let numeros = ["0.9.0", "0.10.0", "0.10.2", "0.13.0", "0.12.0", "0.11.0", "0.10.1"];
+        let mut liste: Vec<_> = numeros.into_iter().map(normale).collect();
+        assert_eq!(chercher(liste.clone()), ["0.11.0", "0.10.2", "0.10.1", "0.10.0"]);
+
+        // Une publication inutilisable ne cache pas les autres.
+        liste[5]["prerelease"] = true.into();
+        liste[2]["assets"] = serde_json::json!([]);
+        liste.push(publication("essai", "a.zip"));
+        assert_eq!(chercher(liste), ["0.10.1", "0.10.0"]);
+
+        let nombreuses = (0..9).map(|n| normale(&format!("0.11.{n}"))).collect();
+        assert_eq!(chercher(nombreuses), ["0.11.8", "0.11.7", "0.11.6", "0.11.5", "0.11.4"]);
+        assert!(chercher(vec![]).is_empty());
+
+        let refusee = precedentes_a(&serveur("403 Forbidden", vec![]), premiere, actuelle);
+        assert!(matches!(refusee, Err(Erreur::TropDeDemandes)));
     }
 
     /// Vérifie avec le vrai GitHub que Windows accepte son certificat. Depuis
@@ -345,6 +435,14 @@ mod tests {
     fn recherche_sur_github() {
         let resultat = chercher_a(DERNIERE, Numero([0, 0, 0]));
         assert!(matches!(resultat, Ok(Some(_)) | Err(Erreur::TropDeDemandes)), "{resultat:?}");
+        match precedentes_a(TOUTES, PREMIERE_AVEC_BOUTON, Numero([0, 10, 2])) {
+            Ok(versions) => {
+                let numeros: Vec<_> = versions.iter().map(|v| v.version.to_string()).collect();
+                assert_eq!(numeros, ["0.10.1", "0.10.0"]);
+                assert!(versions.iter().all(|v| v.publiee_le.is_some()));
+            }
+            Err(e) => assert!(matches!(e, Erreur::TropDeDemandes), "{e:?}"),
+        }
     }
 
     #[test]
