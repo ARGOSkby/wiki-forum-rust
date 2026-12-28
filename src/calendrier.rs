@@ -154,11 +154,11 @@ fn calendrier(
                     bouton = bouton.stroke(ui.visuals().widgets.active.bg_stroke);
                 }
                 let aide = match (choix, ecrit) {
-                    (Choix::Libres(actuel), _) if actuel == jour => "Date de cette page",
-                    (Choix::Libres(_), true) => "Ce jour a déjà une page",
+                    (Choix::Libres(actuel), _) if actuel == jour => "Date de cette note",
+                    (Choix::Libres(_), true) => "Ce jour a déjà une note",
                     (Choix::Libres(_), false) => "Choisir cette date",
-                    (Choix::Tous, true) => "Ouvrir la page de ce jour",
-                    (Choix::Tous, false) => "Créer la page de ce jour",
+                    (Choix::Tous, true) => "Ouvrir la note de ce jour",
+                    (Choix::Tous, false) => "Créer la note de ce jour",
                 };
                 let permis = choix == Choix::Tous || !ecrit || actuel == Some(jour);
                 let reponse =

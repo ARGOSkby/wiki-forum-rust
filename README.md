@@ -18,7 +18,7 @@ lancez-le. Il crée à côté de lui un dossier `donnees` :
 | Raccourci | Action |
 |---|---|
 | Ctrl+N | Nouvelle page |
-| Ctrl+J | Page du jour |
+| Ctrl+J | Note du jour |
 | Ctrl+S | Enregistrer la page |
 | Ctrl+F | Rechercher |
 
@@ -37,15 +37,16 @@ seconde fois retire la mise en forme, et Ctrl+Z annule.
 Quand on sélectionne du texte à la souris, une petite barre avec les boutons les
 plus utiles s'affiche aussi sous le curseur.
 
-## Pages journalières
+## Notes journalières
 
-Le bouton « Page du jour » ouvre la page d'aujourd'hui, ou la crée avec la date
-pour titre. Ce titre peut être changé : la page garde sa date.
+Le bouton « Note du jour » ouvre la note d'aujourd'hui, ou la crée avec la date
+pour titre. C'est une page comme les autres, rattachée à un jour. Son titre peut
+être changé : elle garde sa date.
 
-« Pages journalières », à gauche, réunit ces pages, triées par date, des plus
+« Notes Journalières », à gauche, réunit ces pages, triées par date, des plus
 récentes aux plus anciennes ou l'inverse. « Choisir un jour… » y ouvre un
-calendrier pour retrouver la page d'un autre jour ou la créer ; les jours qui ont
-déjà une page y sont en gras. Pour corriger la date d'une page, cliquer sur
+calendrier pour retrouver la note d'un autre jour ou la créer ; les jours qui ont
+déjà une note y sont en gras. Pour corriger la date d'une note, cliquer sur
 « Modifier », puis sur sa date.
 
 ## Exporter et importer
@@ -67,7 +68,7 @@ sauvegardes ne sont jamais supprimées automatiquement.
 
 Une version récente de l'application ouvre et importe les bases des versions
 précédentes, mais pas l'inverse : la version 0.5 ajoute à la base la date des
-pages journalières, et les versions 0.1 à 0.4 ne l'ouvrent plus ensuite.
+notes journalières, et les versions 0.1 à 0.4 ne l'ouvrent plus ensuite.
 
 Le fichier exporté est une base SQLite, lisible avec d'autres outils. Un
 `wiki.db` copié à la main s'importe aussi, mais sans ses images.

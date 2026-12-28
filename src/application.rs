@@ -426,8 +426,8 @@ impl Application {
                     actions.push(Action::Creer);
                 }
                 let bouton = ui
-                    .button("Page du jour")
-                    .on_hover_text("Ouvrir ou créer la page d'aujourd'hui (Ctrl+J)");
+                    .button("Note du jour")
+                    .on_hover_text("Ouvrir ou créer la note d'aujourd'hui (Ctrl+J)");
                 if bouton.clicked() || ui.input_mut(|i| i.consume_shortcut(&PAGE_DU_JOUR)) {
                     actions.push(Action::OuvrirJour(calendrier::aujourdhui()));
                 }
@@ -447,7 +447,7 @@ impl Application {
             titre_de_section(ui, "Journal");
             let choisie = dans_la_liste && journal;
             let nombre = self.nombres.journalieres;
-            if ligne_laterale(ui, "Pages journalières", nombre, choisie).clicked() {
+            if ligne_laterale(ui, "Notes Journalières", nombre, choisie).clicked() {
                 actions.push(Action::Lister(Filtre {
                     categorie: FiltreCategorie::Toutes,
                     journal: Some(self.ordre),
@@ -506,10 +506,10 @@ impl Application {
                 if self.filtre.journal.is_some() && self.nombres.journalieres == 0 {
                     ui.add_space(60.0);
                     ui.vertical_centered(|ui| {
-                        ui.heading("Aucune page journalière");
-                        ui.label("Créez une page par jour, puis retrouvez-les ici par date.");
+                        ui.heading("Aucune note journalière");
+                        ui.label("Créez une note par jour, puis retrouvez-les ici par date.");
                         ui.add_space(10.0);
-                        if ui.add(bouton_principal(ui, "Créer la page du jour")).clicked() {
+                        if ui.add(bouton_principal(ui, "Créer la note du jour")).clicked() {
                             actions.push(Action::OuvrirJour(calendrier::aujourdhui()));
                         }
                         actions.extend(self.choisir_un_jour(ui));
@@ -594,7 +594,7 @@ impl Application {
                 ui.label(RichText::new(&page.titre).heading().strong());
                 ui.horizontal_wrapped(|ui| {
                     if let Some(jour) = page.jour {
-                        let texte = format!("Page journalière du {}", jour.format("%d/%m/%Y"));
+                        let texte = format!("Note journalière du {}", jour.format("%d/%m/%Y"));
                         if ui.link(texte).clicked() {
                             actions.push(Action::Lister(Filtre {
                                 journal: Some(self.ordre),
@@ -656,7 +656,7 @@ impl Application {
         ui.horizontal(|ui| {
             let titre = match (editeur.id, editeur.jour) {
                 (Some(_), _) => "Modifier la page",
-                (None, Some(_)) => "Nouvelle page journalière",
+                (None, Some(_)) => "Nouvelle note journalière",
                 (None, None) => "Nouvelle page",
             };
             ui.label(RichText::new(titre).family(gras()).size(18.0).strong());
