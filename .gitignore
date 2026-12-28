@@ -7,5 +7,5 @@
 # Configuration locale et secrets
 .env
 
-# Données créées par l'application à côté de l'exécutable
+# Données créées par l'application à côté de l'exécutable jusqu'à la version 0.7
 donnees/
