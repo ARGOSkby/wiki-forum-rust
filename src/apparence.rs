@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    Color32, Context, FontData, FontDefinitions, FontFamily, FontId, TextStyle, Theme, vec2,
+    Color32, Context, FontData, FontDefinitions, FontFamily, FontId, TextStyle, Theme, Visuals,
+    vec2,
 };
 
 pub const TAILLE_TEXTE: f32 = 15.0;
@@ -50,26 +51,22 @@ pub fn installer(ctx: &Context) {
         style.spacing.button_padding = vec2(10.0, 5.0);
         style.spacing.interact_size.y = 26.0;
     });
-    // Texte plus contrasté, rouge moins vif et champs de saisie plus visibles
-    // que ceux d'egui.
-    for (theme, texte, erreur, champ) in [
-        (
-            Theme::Dark,
-            Color32::from_gray(212),
-            Color32::from_rgb(255, 120, 110),
-            Color32::from_gray(38),
-        ),
-        (
-            Theme::Light,
-            Color32::from_gray(35),
-            Color32::from_rgb(180, 30, 25),
-            Color32::from_gray(236),
-        ),
-    ] {
-        ctx.style_mut_of(theme, |style| {
-            style.visuals.widgets.noninteractive.fg_stroke.color = texte;
-            style.visuals.error_fg_color = erreur;
-            style.visuals.text_edit_bg_color = Some(champ);
-        });
-    }
+}
+
+/// Rouge des erreurs, moins vif que celui d'egui.
+pub const ERREUR_CLAIR: Color32 = Color32::from_rgb(180, 30, 25);
+pub const ERREUR_SOMBRE: Color32 = Color32::from_rgb(255, 120, 110);
+
+/// Couleurs de l'application avant celles que l'utilisateur choisit. Le texte
+/// est plus contrasté et les champs de saisie plus visibles que ceux d'egui.
+pub fn visuels_d_origine(theme: Theme) -> Visuals {
+    let (texte, erreur, champ) = match theme {
+        Theme::Dark => (Color32::from_gray(212), ERREUR_SOMBRE, Color32::from_gray(38)),
+        Theme::Light => (Color32::from_gray(35), ERREUR_CLAIR, Color32::from_gray(236)),
+    };
+    let mut visuels = theme.default_visuals();
+    visuels.widgets.noninteractive.fg_stroke.color = texte;
+    visuels.error_fg_color = erreur;
+    visuels.text_edit_bg_color = Some(champ);
+    visuels
 }

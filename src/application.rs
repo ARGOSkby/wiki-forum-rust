@@ -10,13 +10,13 @@ use std::{
 
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use eframe::egui::{
-    self, Align, Button, CentralPanel, ComboBox, Context, CursorIcon, Frame, Id, Key,
-    KeyboardShortcut, Label, Layout, Margin, Modal, Modifiers, Panel, RichText, ScrollArea, Sense,
-    TextEdit, Ui, UiBuilder, ViewportCommand, text::CCursorRange, text_edit::TextEditState,
+    self, Align, Align2, Button, CentralPanel, Color32, ComboBox, Context, CursorIcon, Frame, Id,
+    Key, KeyboardShortcut, Label, Layout, Margin, Modal, Modifiers, Panel, RichText, ScrollArea,
+    Sense, TextEdit, Ui, UiBuilder, ViewportCommand, text::CCursorRange, text_edit::TextEditState,
 };
 
 use crate::{
-    apparence::gras,
+    apparence::{gras, visuels_d_origine},
     base::{
         Apercu, Base, Erreur, Etiquette, Filtre, FiltreCategorie, LIMITE_RESULTATS, Nombres, Ordre,
         Page, Resultat, Saisie, Version,
@@ -26,6 +26,7 @@ use crate::{
     },
     calendrier::{self, Choix as ChoixDuJour},
     connexion,
+    couleurs::{Couleurs, Selecteur},
     emplacement::{self, Emplacement, Remplissage},
     images,
     markdown::{self, Document},
@@ -267,6 +268,7 @@ struct Tache {
 
 enum Dialogue {
     Parametres,
+    Couleurs(Selecteur),
     Connexion(Box<Formulaire>),
     /// Proposer de copier les pages de ce PC dans une base en ligne vide.
     CopierVersEnLigne {
@@ -299,6 +301,9 @@ pub struct Application {
     /// Images de la base utilisée.
     images: PathBuf,
     choix: connexion::Choix,
+    couleurs: Couleurs,
+    /// Dernières couleurs enregistrées.
+    couleurs_gardees: Couleurs,
     tache: Option<Tache>,
     /// Contenu affiché dont les images sont peut-être à télécharger.
     images_a_verifier: Option<String>,
@@ -327,6 +332,8 @@ impl Application {
             images: emplacement.images(),
             emplacement,
             choix: connexion::Choix::default(),
+            couleurs: Couleurs::default(),
+            couleurs_gardees: Couleurs::default(),
             tache: None,
             images_a_verifier: None,
             vue: Vue::Liste,
@@ -344,6 +351,10 @@ impl Application {
         };
         let choix = connexion::Choix::lire(application.emplacement.reglages());
         application.choix = application.retenir_erreur(choix).unwrap_or_default();
+        let couleurs = Couleurs::lire(application.emplacement.reglages());
+        application.couleurs = application.retenir_erreur(couleurs).unwrap_or_default();
+        application.couleurs_gardees = application.couleurs.clone();
+        application.couleurs.appliquer(ctx);
         // Même si la base en ligne est choisie, pour reprendre l'ancien wiki.
         application.ouvrir_base_locale(|application, resultat| {
             if application.choix.en_ligne {
@@ -721,6 +732,16 @@ impl Application {
                 None
             }
         }
+    }
+
+    /// Applique les couleurs choisies, et les garde une fois la souris relâchée.
+    fn suivre_couleurs(&mut self, ctx: &Context) {
+        if self.couleurs == self.couleurs_gardees || ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        self.couleurs_gardees = self.couleurs.clone();
+        let resultat = self.couleurs.ecrire(self.emplacement.reglages());
+        self.retenir_erreur(resultat);
     }
 
     fn modifications_en_cours(&self) -> bool {
@@ -1621,6 +1642,7 @@ impl Application {
             Rester,
             /// Exécuter, après confirmation si une page modifiée serait perdue.
             Demander(Action),
+            ReglerCouleurs,
             Executer(Action),
             EnregistrerPuis(Action),
             Importer(Mode),
@@ -1642,10 +1664,32 @@ impl Application {
         }
         let Some(dialogue) = &mut self.dialogue else { return };
         let mut choix = None;
-        let cadre = Frame::popup(&ctx.global_style()).inner_margin(20);
-        let modal = Modal::new(Id::unique("dialogue")).frame(cadre).show(ctx, |ui| {
+        let mut style = (*ctx.global_style()).clone();
+        let mut fenetre_modale = Modal::new(Id::unique("dialogue"));
+        if matches!(dialogue, Dialogue::Couleurs(_)) {
+            // Dans un coin et sans voile, pour voir l'effet sur l'interface. Avec
+            // les couleurs d'origine, pour rester lisible quoi que l'on choisisse.
+            style.visuals = visuels_d_origine(ctx.theme());
+            let id = Id::unique("couleurs");
+            fenetre_modale = Modal::new(id)
+                .area(Modal::default_area(id).anchor(Align2::RIGHT_BOTTOM, [-16.0, -16.0]))
+                .backdrop_color(Color32::TRANSPARENT);
+        }
+        let cadre = Frame::popup(&style).inner_margin(20);
+        let modal = fenetre_modale.frame(cadre).show(ctx, |ui| {
+            ui.set_style(style);
             ui.set_width(440.0);
             match dialogue {
+                Dialogue::Couleurs(selecteur) => {
+                    let avant = self.couleurs.clone();
+                    if selecteur.afficher(ui, &mut self.couleurs) {
+                        choix = Some(Choix::Rester);
+                    }
+                    if self.couleurs != avant {
+                        self.couleurs.appliquer(ctx);
+                        ctx.request_repaint();
+                    }
+                }
                 Dialogue::Parametres => {
                     ui.label(RichText::new("Paramètres").family(gras()).size(18.0));
                     ui.add_space(8.0);
@@ -1714,6 +1758,15 @@ impl Application {
                                         choix = Some(Choix::Demander(Action::Exporter));
                                     }
                                 });
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Couleurs");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Personnaliser…").clicked() {
+                                choix = Some(Choix::ReglerCouleurs);
+                            }
                         });
                     });
                     ui.add_space(12.0);
@@ -1927,6 +1980,10 @@ impl Application {
                     self.dialogue = None;
                 }
             }
+            Choix::ReglerCouleurs => {
+                let selecteur = Selecteur::nouveau(ctx.theme(), &self.couleurs);
+                self.dialogue = Some(Dialogue::Couleurs(selecteur));
+            }
             Choix::Executer(action) => self.executer(action, ctx, fenetre),
             Choix::EnregistrerPuis(action) => {
                 if self.enregistrer() {
@@ -1969,7 +2026,12 @@ impl eframe::App for Application {
 
         // Un dialogue ouvert bloque la souris, mais pas les raccourcis clavier.
         let bloque = self.dialogue.is_some() || self.tache.is_some();
+        let couleurs = matches!(self.dialogue, Some(Dialogue::Couleurs(_)));
         let contenu = |ui: &mut Ui| {
+            if couleurs {
+                // Montrer les couleurs telles qu'elles seront.
+                ui.visuals_mut().disabled_alpha = 1.0;
+            }
             if bloque {
                 ui.disable();
             }
@@ -2020,6 +2082,7 @@ impl eframe::App for Application {
         }
         self.verifier_images();
         self.afficher_dialogue(&ctx, fenetre);
+        self.suivre_couleurs(&ctx);
         if !bloque && let Some(action) = actions.into_iter().next() {
             self.demander(action, &ctx, fenetre);
         }
