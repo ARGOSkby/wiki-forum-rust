@@ -58,13 +58,7 @@ fn appliquer(outil: Outil, texte: &mut String, selection: Range<usize>) -> Range
             let debut = inserer_bloc(texte, &selection, tableau).start + 2;
             debut..debut + "Colonne 1".len()
         }
-        Outil::Separateur => {
-            let fin = inserer_bloc(texte, &selection, "---").end;
-            // Reprend l'écriture après la ligne vide qui suit.
-            let suite =
-                texte[fin..].match_indices('\n').nth(1).map_or(texte.len(), |(i, _)| fin + i + 1);
-            suite..suite
-        }
+        Outil::Separateur => inserer_puis_continuer(texte, &selection, "---"),
     }
 }
 
@@ -282,6 +276,17 @@ fn inserer_bloc(texte: &mut String, selection: &Range<usize>, bloc: &str) -> Ran
     let debut = place.start + sauts_avant;
     texte.replace_range(place, &nouveau);
     debut..debut + bloc.len()
+}
+
+/// Insère un bloc et place le curseur après la ligne vide qui le suit.
+fn inserer_puis_continuer(
+    texte: &mut String,
+    selection: &Range<usize>,
+    bloc: &str,
+) -> Range<usize> {
+    let fin = inserer_bloc(texte, selection, bloc).end;
+    let suite = texte[fin..].match_indices('\n').nth(1).map_or(texte.len(), |(i, _)| fin + i + 1);
+    suite..suite
 }
 
 // ------------------------------------------------------- Dans une ligne
@@ -564,20 +569,43 @@ pub fn appliquer_au_champ(
     curseur: Option<CCursorRange>,
     outil: Outil,
 ) -> CCursorRange {
+    modifier_le_champ(ctx, champ, texte, curseur, |t, selection| appliquer(outil, t, selection))
+}
+
+/// Insère des images, déjà en Markdown, après la ligne du curseur.
+pub fn inserer_images(
+    ctx: &Context,
+    champ: Id,
+    texte: &mut String,
+    curseur: Option<CCursorRange>,
+    images: &str,
+) -> CCursorRange {
+    modifier_le_champ(ctx, champ, texte, curseur, |t, selection| {
+        inserer_puis_continuer(t, &selection, images)
+    })
+}
+
+fn modifier_le_champ(
+    ctx: &Context,
+    champ: Id,
+    texte: &mut String,
+    curseur: Option<CCursorRange>,
+    modifier: impl FnOnce(&mut String, Range<usize>) -> Range<usize>,
+) -> CCursorRange {
     let curseur = curseur.unwrap_or_else(|| CCursorRange::one(CCursor::end_of_str(texte)));
     // egui compte en caractères.
     let [debut, fin] = curseur
         .sorted_cursors()
         .map(|c| texte.char_indices().nth(c.index.0).map_or(texte.len(), |(position, _)| position));
 
-    // Un Ctrl+Z ramène à l'état d'avant l'outil.
+    // Un Ctrl+Z ramène à l'état d'avant la modification.
     let mut etat = TextEditState::load(ctx, champ).unwrap_or_default();
     let mut annulation = etat.undoer();
     annulation.add_undo(&(curseur, texte.clone()));
     etat.set_undoer(annulation);
     etat.store(ctx, champ);
 
-    let Range { start, end } = appliquer(outil, texte, debut..fin);
+    let Range { start, end } = modifier(texte, debut..fin);
     let [debut, fin] = [start, end].map(|o| CCursor::new(texte[..o].chars().count()));
     CCursorRange::two(debut, fin)
 }
@@ -590,9 +618,11 @@ pub fn selectionner(ctx: &Context, champ: Id, curseur: CCursorRange) {
     ctx.memory_mut(|m| m.request_focus(champ));
 }
 
-/// Affiche la barre au-dessus du texte et renvoie l'outil choisi.
-pub fn barre(ui: &mut Ui) -> Option<Outil> {
+/// Affiche la barre au-dessus du texte. Renvoie l'outil choisi, et si le bouton
+/// « Image » a été cliqué : il faut alors choisir un fichier avant d'insérer.
+pub fn barre(ui: &mut Ui) -> (Option<Outil>, bool) {
     let mut choisi = None;
+    let mut image = false;
     ui.horizontal_wrapped(|ui| {
         ui.menu_button("Titre…", |ui| {
             for (niveau, nom, taille) in
@@ -618,8 +648,10 @@ pub fn barre(ui: &mut Ui) -> Option<Outil> {
             ],
         );
         choisi = choisi.or(autre);
+        ui.separator();
+        image = icone(ui, "Insérer une image", dessiner_image).clicked();
     });
-    choisi
+    (choisi, image)
 }
 
 /// Affiche une petite barre sous la ligne du curseur, ou au-dessus si cette
@@ -779,6 +811,15 @@ fn dessiner_tableau(dessin: &Painter, zone: Rect, couleur: Color32) {
         dessin.hline(zone.x_range(), zone.top() + y, trait_);
     }
     dessin.vline(zone.center().x, zone.y_range(), trait_);
+}
+
+/// Un paysage encadré : deux montagnes et le soleil.
+fn dessiner_image(dessin: &Painter, zone: Rect, couleur: Color32) {
+    dessin.rect_stroke(zone, 2, Stroke::new(EPAISSEUR, couleur), StrokeKind::Inside);
+    let p = |x: f32, y: f32| zone.min + vec2(x, y);
+    dessin.circle_filled(p(12.0, 4.7), 1.6, couleur);
+    let montagnes = vec![p(1.5, 11.5), p(6.0, 6.0), p(9.5, 10.5), p(11.5, 8.5), p(15.5, 12.5)];
+    dessin.add(Shape::line(montagnes, Stroke::new(EPAISSEUR, couleur)));
 }
 
 fn dessiner_separateur(dessin: &Painter, zone: Rect, couleur: Color32) {
@@ -950,6 +991,20 @@ mod tests {
         assert_eq!(essayer(Outil::Tableau, "a¦b\nc"), format!("ab\n\n{tableau}\n\nc"));
         assert_eq!(essayer(Outil::Separateur, "a¦"), "a\n\n---\n\n¦");
         assert_eq!(essayer(Outil::Separateur, "a\n\n¦\n\u{a0}\nb"), "a\n\n---\n\u{a0}\n¦b");
+    }
+
+    #[test]
+    fn images() {
+        let inserer = |avant: &str| {
+            let position = avant.find('¦').unwrap();
+            let mut texte = avant.replace('¦', "");
+            let suite =
+                inserer_puis_continuer(&mut texte, &(position..position), "![a](a.png)").start;
+            texte.insert(suite, '¦');
+            texte
+        };
+        assert_eq!(inserer("¦"), "![a](a.png)\n\n¦");
+        assert_eq!(inserer("un m¦ot\nsuite"), "un mot\n\n![a](a.png)\n\n¦suite");
     }
 
     /// Aucun outil ne doit planter, où que soit la sélection.

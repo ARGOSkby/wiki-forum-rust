@@ -21,6 +21,7 @@ use crate::{
         separer_tags,
     },
     calendrier::{self, Choix as ChoixDuJour},
+    images,
     markdown::Document,
     outils::{self, Outil},
     texte::{nettoyer, plier},
@@ -76,6 +77,10 @@ struct Editeur {
     barre_flottante: Option<f32>,
     /// Outil choisi dans cette barre, appliqué à l'affichage suivant.
     outil_choisi: Option<Outil>,
+    /// Le bouton « Image » vient d'être cliqué.
+    image_demandee: bool,
+    /// Images choisies, en Markdown, insérées à l'affichage suivant.
+    images_choisies: Option<String>,
     /// Saisie au dernier enregistrement, pour détecter les modifications.
     origine: Saisie,
     document: Document,
@@ -94,6 +99,8 @@ impl Editeur {
             curseur: None,
             barre_flottante: None,
             outil_choisi: None,
+            image_demandee: false,
+            images_choisies: None,
             origine: Saisie::default(),
             document: Document::default(),
             apercu: true,
@@ -129,6 +136,8 @@ impl Editeur {
             curseur: None,
             barre_flottante: None,
             outil_choisi: None,
+            image_demandee: false,
+            images_choisies: None,
             origine: Saisie::default(),
             document: Document::analyser(&page.contenu),
             apercu: true,
@@ -436,6 +445,30 @@ impl Application {
             lignes.push(format!("Votre ancien wiki est sauvegardé dans {}", sauvegarde.display()));
             self.dialogue = Some(Dialogue::Information { titre: "Import terminé", lignes });
         }
+    }
+
+    /// Fait choisir des images, les copie avec les données du wiki, puis les
+    /// insère dans la page en cours d'édition.
+    fn choisir_images(&mut self, ctx: &Context, fenetre: &eframe::Frame) {
+        let choix = rfd::FileDialog::new()
+            .set_parent(fenetre)
+            .set_title("Insérer des images")
+            .add_filter("Images", &images::EXTENSIONS)
+            .pick_files();
+        let Some(fichiers) = choix else { return };
+        self.erreur = None;
+        // Une image refusée n'empêche pas d'insérer les autres.
+        let mut ajoutees = Vec::new();
+        for fichier in fichiers {
+            let image = images::ajouter(&self.images, &fichier);
+            ajoutees.extend(self.retenir_erreur(image));
+        }
+        if let Vue::Edition(editeur) = &mut self.vue
+            && !ajoutees.is_empty()
+        {
+            editeur.images_choisies = Some(ajoutees.join("\n\n"));
+        }
+        ctx.request_repaint();
     }
 
     /// Enregistre la page en cours d'édition. Renvoie `false` en cas d'échec,
@@ -929,13 +962,22 @@ impl Application {
         });
         ui.add_space(6.0);
         let champ = Id::unique(CONTENU);
-        let outil = outils::barre(ui).or(editeur.outil_choisi.take());
-        let nouveau_curseur = outil.map(|outil| {
-            let Editeur { contenu, curseur, .. } = &mut **editeur;
-            let curseur = outils::appliquer_au_champ(ui.ctx(), champ, contenu, *curseur, outil);
+        let (outil, image_demandee) = outils::barre(ui);
+        editeur.image_demandee = image_demandee;
+        let outil = outil.or(editeur.outil_choisi.take());
+        let nouveau_curseur = {
+            let Editeur { contenu, curseur, images_choisies, .. } = &mut **editeur;
+            if let Some(images) = images_choisies.take() {
+                Some(outils::inserer_images(ui.ctx(), champ, contenu, *curseur, &images))
+            } else {
+                outil.map(|outil| {
+                    outils::appliquer_au_champ(ui.ctx(), champ, contenu, *curseur, outil)
+                })
+            }
+        };
+        if nouveau_curseur.is_some() {
             editeur.document = Document::analyser(&editeur.contenu);
-            curseur
-        });
+        }
         ui.add_space(4.0);
 
         if editeur.apercu {
@@ -1261,6 +1303,11 @@ impl eframe::App for Application {
                 }
             });
 
+        if let Vue::Edition(editeur) = &mut self.vue
+            && std::mem::take(&mut editeur.image_demandee)
+        {
+            self.choisir_images(&ctx, fenetre);
+        }
         self.afficher_dialogue(&ctx, fenetre);
         if !bloque && let Some(action) = actions.into_iter().next() {
             self.demander(action, &ctx, fenetre);

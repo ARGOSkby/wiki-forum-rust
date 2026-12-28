@@ -15,6 +15,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionB
 use tempfile::NamedTempFile;
 
 use super::*;
+use crate::images::EXTENSIONS;
 
 const TABLE_IMAGES: &str = "
 DROP TABLE IF EXISTS images;
@@ -23,10 +24,6 @@ CREATE TABLE images (
     contenu LONGBLOB NOT NULL
 );
 ";
-
-/// Seules les images que les pages savent afficher sont échangées : un fichier
-/// importé ne peut pas déposer autre chose, comme un programme.
-const FORMATS: [&str; 5] = ["gif", "jpeg", "jpg", "png", "webp"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
@@ -340,7 +337,9 @@ fn nom_de_copie(nom: &str, essai: usize) -> String {
 }
 
 /// Vrai si `nom` désigne une image rangée dans le dossier des images, avec un
-/// nom que Windows accepte.
+/// nom que Windows accepte. Seules les images que les pages savent afficher sont
+/// échangées : un fichier importé ne peut pas déposer autre chose, comme un
+/// programme.
 fn nom_accepte(nom: &str) -> bool {
     let partie_acceptee = |partie: &str| {
         !partie.is_empty()
@@ -351,7 +350,7 @@ fn nom_accepte(nom: &str) -> bool {
     nom.split('/').all(partie_acceptee)
         && nom
             .rsplit_once('.')
-            .is_some_and(|(_, extension)| FORMATS.contains(&&*extension.to_ascii_lowercase()))
+            .is_some_and(|(_, extension)| EXTENSIONS.contains(&&*extension.to_ascii_lowercase()))
 }
 
 /// Chemins des images, relatifs au dossier et séparés par des « / ».
@@ -380,7 +379,7 @@ fn lister_images(dossier: &Path) -> Resultat<Vec<String>> {
     Ok(noms)
 }
 
-fn ecrire(chemin: &Path, contenu: &[u8]) -> Resultat<()> {
+pub fn ecrire(chemin: &Path, contenu: &[u8]) -> Resultat<()> {
     let dossier = chemin.parent().unwrap_or(Path::new(""));
     fs::create_dir_all(dossier).map_err(sur(dossier))?;
     let mut provisoire = NamedTempFile::new_in(dossier).map_err(sur(dossier))?;
@@ -395,7 +394,7 @@ fn est_la_base(base: &Base, chemin: &Path) -> bool {
     actuelle.is_some() && actuelle == reel(chemin)
 }
 
-fn sur(chemin: &Path) -> impl FnOnce(io::Error) -> Erreur {
+pub fn sur(chemin: &Path) -> impl FnOnce(io::Error) -> Erreur {
     let chemin = chemin.to_owned();
     move |e| Erreur::Fichier(chemin, e)
 }

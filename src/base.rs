@@ -95,6 +95,14 @@ pub enum Erreur {
     FichierInvalide,
     /// L'export écraserait la base en cours d'utilisation.
     FichierDuWiki,
+    /// Le fichier choisi n'est pas une image que les pages savent afficher.
+    ImageInvalide(String),
+    ImageTropGrande {
+        nom: String,
+        largeur: u32,
+        hauteur: u32,
+        max: u32,
+    },
     Fichier(PathBuf, io::Error),
     Sqlite(rusqlite::Error),
 }
@@ -121,6 +129,20 @@ impl fmt::Display for Erreur {
                 write!(
                     f,
                     "Ce fichier est la base que l'application utilise. Choisissez-en un autre."
+                )
+            }
+            Self::ImageInvalide(nom) => {
+                write!(
+                    f,
+                    "« {nom} » n'est pas une image utilisable. Choisissez une image PNG, JPEG, \
+                     GIF ou WebP."
+                )
+            }
+            Self::ImageTropGrande { nom, largeur, hauteur, max } => {
+                write!(
+                    f,
+                    "« {nom} » est trop grande ({largeur} × {hauteur} pixels). Réduisez-la à \
+                     {max} pixels de côté au maximum."
                 )
             }
             Self::Fichier(chemin, e) => {
