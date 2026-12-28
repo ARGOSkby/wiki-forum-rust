@@ -29,9 +29,10 @@ l'écrivant dans une page, et disparaît avec la dernière page qui l'utilise.
 
 La barre d'outils au-dessus du texte évite de connaître le Markdown : titres,
 gras, italique, barré, listes à puces, numérotées ou de tâches, citation, code,
-lien, tableau et ligne de séparation. Un bouton s'applique au texte sélectionné,
-au mot où se trouve le curseur, ou insère un exemple à remplacer. Cliquer une
-seconde fois retire la mise en forme, et Ctrl+Z annule.
+lien web, lien vers une page, tableau et ligne de séparation. Un bouton
+s'applique au texte sélectionné, au mot où se trouve le curseur, ou insère un
+exemple à remplacer. Cliquer une seconde fois retire la mise en forme, et Ctrl+Z
+annule.
 
 Quand on sélectionne du texte à la souris, une petite barre avec les boutons les
 plus utiles s'affiche aussi sous le curseur.
@@ -42,6 +43,17 @@ maximum. Elles sont copiées dans `donnees/images`, puis affichées après la li
 du curseur : l'original peut ensuite être déplacé ou supprimé. Dans le texte, une
 image s'écrit `![Mon chat](chat.png)`. La retirer d'une page ne supprime pas sa
 copie de `donnees/images`.
+
+## Liens entre pages
+
+`[[Titre de la page]]` crée un lien vers une autre page, sans tenir compte des
+majuscules ni des accents. `[[Titre de la page|autre texte]]` affiche un autre
+texte. Un lien rouge mène à une page qui n'existe pas encore : cliquer dessus la
+crée avec ce titre.
+
+En bas de chaque page, « Pages qui renvoient ici » donne la liste des pages qui
+contiennent un lien vers elle. Renommer une page ne corrige pas les liens des
+autres pages : ils deviennent rouges, et sont à modifier à la main.
 
 ## Notes journalières
 
@@ -54,6 +66,18 @@ récentes aux plus anciennes ou l'inverse. « Choisir un jour… » y ouvre un
 calendrier pour retrouver la note d'un autre jour ou la créer ; les jours qui ont
 déjà une note y sont en gras. Pour corriger la date d'une note, cliquer sur
 « Modifier », puis sur sa date.
+
+## Historique d'une page
+
+À chaque modification enregistrée, la version précédente de la page est gardée :
+titre, contenu, catégorie, tags et date. Le bouton « Historique », sur une page,
+affiche ces anciennes versions. « Restaurer cette version » remet la page dans
+cet état ; la version remplacée rejoint l'historique, on peut donc revenir en
+arrière.
+
+Aucune version n'est supprimée automatiquement. L'historique disparaît quand on
+supprime la page, et suit les pages dans les exports et les imports. Il ne garde
+pas les images, seulement le texte.
 
 ## Exporter et importer
 
@@ -73,8 +97,8 @@ Pour revenir en arrière, importez cette sauvegarde avec « Tout remplacer ». C
 sauvegardes ne sont jamais supprimées automatiquement.
 
 Une version récente de l'application ouvre et importe les bases des versions
-précédentes, mais pas l'inverse : la version 0.5 ajoute à la base la date des
-notes journalières, et les versions 0.1 à 0.4 ne l'ouvrent plus ensuite.
+précédentes, mais pas l'inverse : la version 0.6 ajoute à la base l'historique
+des pages, et les versions 0.1 à 0.5 ne l'ouvrent plus ensuite.
 
 Le fichier exporté est une base SQLite, lisible avec d'autres outils. Un
 `wiki.db` copié à la main s'importe aussi, mais sans ses images.

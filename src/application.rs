@@ -1,7 +1,7 @@
 //! Interface de l'application.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -16,8 +16,9 @@ use crate::{
     apparence::gras,
     base::{
         Apercu, Base, Etiquette, Filtre, FiltreCategorie, LIMITE_RESULTATS, Nombres, Ordre, Page,
-        Resultat, Saisie,
+        Resultat, Saisie, Version,
         echange::{self, Bilan, Import, Mode},
+        separer_tags,
     },
     calendrier::{self, Choix as ChoixDuJour},
     images,
@@ -37,10 +38,24 @@ enum Vue {
     Liste,
     Lecture(Box<Lecture>),
     Edition(Box<Editeur>),
+    Historique(Box<Historique>),
 }
 
 struct Lecture {
     page: Page,
+    document: Document,
+    /// Id et titre des pages qui contiennent un lien vers celle-ci.
+    renvois: Vec<(i64, String)>,
+}
+
+/// Les anciennes versions d'une page, dont une affichée.
+struct Historique {
+    page: Page,
+    /// De la plus récente à la plus ancienne.
+    versions: Vec<Version>,
+    /// Position dans `versions`.
+    choisie: usize,
+    /// Contenu de la version choisie.
     document: Document,
 }
 
@@ -104,6 +119,12 @@ impl Editeur {
         editeur
     }
 
+    fn titree(titre: String) -> Self {
+        let mut editeur = Self { titre, ..Self::nouveau(String::new()) };
+        editeur.origine = editeur.saisie();
+        editeur
+    }
+
     fn modifier(page: &Page) -> Self {
         let mut editeur = Self {
             id: Some(page.id),
@@ -149,10 +170,6 @@ impl Editeur {
     }
 }
 
-fn separer_tags(tags: &str) -> Vec<String> {
-    tags.split(',').map(nettoyer).filter(|t| !t.is_empty()).collect()
-}
-
 /// Ce que l'utilisateur demande. Exécuté une fois l'affichage terminé, et
 /// après confirmation si une page en cours d'édition serait perdue.
 #[derive(Clone)]
@@ -161,8 +178,14 @@ enum Action {
     Ouvrir(i64),
     /// Ouvrir la page journalière de ce jour, ou la créer.
     OuvrirJour(NaiveDate),
+    /// Ouvrir la page qui porte ce titre, ou la créer.
+    OuvrirTitre(String),
     Creer,
     Modifier(i64),
+    /// Afficher les anciennes versions de cette page.
+    VoirHistorique(i64),
+    /// Remettre la page dans l'état de la version affichée.
+    Restaurer,
     Supprimer(i64),
     Exporter,
     /// Choisir un fichier, puis demander confirmation avant de l'importer.
@@ -197,6 +220,8 @@ pub struct Application {
     nombres: Nombres,
     /// Jours qui ont déjà une page journalière.
     jours: BTreeSet<NaiveDate>,
+    /// Clés des titres de toutes les pages, pour les liens entre elles.
+    titres: HashSet<String>,
     /// Dernier ordre choisi pour les pages journalières.
     ordre: Ordre,
     dialogue: Option<Dialogue>,
@@ -217,6 +242,7 @@ impl Application {
             tags: Vec::new(),
             nombres: Nombres::default(),
             jours: BTreeSet::new(),
+            titres: HashSet::new(),
             ordre: Ordre::default(),
             dialogue: None,
             erreur: None,
@@ -237,6 +263,7 @@ impl Application {
         self.tags = self.base.tags()?;
         self.nombres = self.base.compter()?;
         self.jours = self.base.jours()?;
+        self.titres = self.base.cles()?;
         // Une catégorie ou un tag disparaît avec sa dernière page.
         if let FiltreCategorie::Une(id) = self.filtre.categorie
             && !self.categories.iter().any(|(c, _)| c.id == id)
@@ -291,6 +318,17 @@ impl Application {
                     None => {}
                 }
             }
+            Action::OuvrirTitre(titre) => {
+                let page = self.base.page_titree(&titre);
+                match self.retenir_erreur(page) {
+                    Some(Some(id)) => self.ouvrir(id),
+                    Some(None) => {
+                        self.editer(Editeur::titree(titre), ctx);
+                        ctx.memory_mut(|m| m.request_focus(Id::unique(CONTENU)));
+                    }
+                    None => {}
+                }
+            }
             Action::Creer => {
                 // Reprend la catégorie que l'utilisateur est en train de consulter.
                 let categorie = match self.filtre.categorie {
@@ -307,6 +345,18 @@ impl Application {
                     self.editer(Editeur::modifier(&page), ctx);
                 }
             }
+            Action::VoirHistorique(id) => {
+                let lu = self.base.lire(id).and_then(|page| Ok((page, self.base.versions(id)?)));
+                if let Some((page, versions)) = self.retenir_erreur(lu) {
+                    let document = versions
+                        .first()
+                        .map(|v| Document::analyser(&v.saisie.contenu))
+                        .unwrap_or_default();
+                    let historique = Historique { page, versions, choisie: 0, document };
+                    self.vue = Vue::Historique(Box::new(historique));
+                }
+            }
+            Action::Restaurer => self.restaurer(),
             Action::Supprimer(id) => {
                 let resultat = self.base.supprimer(id);
                 if self.retenir_erreur(resultat).is_some() {
@@ -340,8 +390,28 @@ impl Application {
     fn ouvrir(&mut self, id: i64) {
         let page = self.base.lire(id);
         if let Some(page) = self.retenir_erreur(page) {
+            let renvois = self.base.renvois(&page);
+            let renvois = self.retenir_erreur(renvois).unwrap_or_default();
             let document = Document::analyser(&page.contenu);
-            self.vue = Vue::Lecture(Box::new(Lecture { page, document }));
+            self.vue = Vue::Lecture(Box::new(Lecture { page, document, renvois }));
+        }
+    }
+
+    fn restaurer(&mut self) {
+        let Vue::Historique(historique) = &self.vue else { return };
+        let Some(version) = historique.versions.get(historique.choisie).cloned() else { return };
+        let resultat = self.base.restaurer(historique.page.id, &version);
+        let page = historique.page.id;
+        if self.retenir_erreur(resultat).is_none() {
+            return;
+        }
+        self.ouvrir(page);
+        self.actualiser();
+        if let Vue::Lecture(lecture) = &self.vue {
+            let lignes = ecarts_de_restauration(&lecture.page, &version.saisie);
+            if !lignes.is_empty() {
+                self.dialogue = Some(Dialogue::Information { titre: "Version restaurée", lignes });
+            }
         }
     }
 
@@ -607,7 +677,7 @@ impl Application {
 
     fn lecture(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let Vue::Lecture(lecture) = &self.vue else { return };
-        let Lecture { page, document } = &**lecture;
+        let Lecture { page, document, renvois } = &**lecture;
         let mut supprimer = false;
 
         ScrollArea::vertical().id_salt(page.id).auto_shrink(false).show(ui, |ui| {
@@ -619,6 +689,13 @@ impl Application {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Modifier").clicked() {
                             actions.push(Action::Modifier(page.id));
+                        }
+                        if ui
+                            .button("Historique")
+                            .on_hover_text("Revoir ou restaurer une ancienne version")
+                            .clicked()
+                        {
+                            actions.push(Action::VoirHistorique(page.id));
                         }
                         supprimer = ui.button("Supprimer").clicked();
                     });
@@ -673,12 +750,124 @@ impl Application {
                 if document.est_vide() {
                     ui.label(RichText::new("Cette page est vide.").weak().italics());
                 }
-                document.afficher(ui, &self.images);
+                let choisie = document.afficher(ui, &self.images, &self.titres);
+                actions.extend(choisie.map(Action::OuvrirTitre));
+                if !renvois.is_empty() {
+                    ui.add_space(28.0);
+                    ui.separator();
+                    titre_de_section(ui, "Pages qui renvoient ici");
+                    for (id, titre) in renvois {
+                        if ui.link(titre).clicked() {
+                            actions.push(Action::Ouvrir(*id));
+                        }
+                    }
+                }
                 ui.add_space(40.0);
             });
         });
         if supprimer {
             self.dialogue = Some(Dialogue::Supprimer { id: page.id, titre: page.titre.clone() });
+        }
+    }
+
+    fn historique(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let Vue::Historique(historique) = &mut self.vue else { return };
+        let Historique { page, versions, choisie, document } = &mut **historique;
+
+        ui.horizontal(|ui| {
+            if ui.button("Retour à la page").clicked() {
+                actions.push(Action::Ouvrir(page.id));
+            }
+            if !versions.is_empty() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let bouton = ui
+                        .add(bouton_principal(ui, "Restaurer cette version"))
+                        .on_hover_text("La version actuelle restera dans l'historique");
+                    if bouton.clicked() {
+                        actions.push(Action::Restaurer);
+                    }
+                });
+            }
+        });
+        ui.add_space(6.0);
+        let titre = format!("Historique de « {} »", page.titre);
+        ui.add(Label::new(RichText::new(titre).family(gras()).size(18.0).strong()).truncate());
+        ui.label(
+            RichText::new(format!("Version actuelle : {}", date_locale(page.modifie_le))).weak(),
+        );
+        ui.add_space(6.0);
+
+        let Some(version) = versions.get(*choisie) else {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.heading("Aucune ancienne version");
+                ui.label("Chaque modification de cette page gardera ici sa version précédente.");
+            });
+            return;
+        };
+
+        let mut clic = None;
+        Panel::left("versions")
+            .resizable(false)
+            .exact_size(190.0)
+            .frame(Frame::new().inner_margin(Margin { right: 12, ..Margin::ZERO }))
+            .show(ui, |ui| {
+                titre_de_section(ui, "Anciennes versions");
+                ScrollArea::vertical().id_salt(("versions", page.id)).auto_shrink(false).show(
+                    ui,
+                    |ui| {
+                        for (n, version) in versions.iter().enumerate() {
+                            let date = date_locale(version.modifie_le);
+                            let bouton = Button::selectable(n == *choisie, date)
+                                .min_size(egui::vec2(ui.available_width(), 0.0));
+                            if ui.add(bouton).clicked() {
+                                clic = Some(n);
+                            }
+                        }
+                    },
+                );
+            });
+        CentralPanel::default()
+            .frame(Frame::new().inner_margin(Margin { left: 16, ..Margin::ZERO }))
+            .show(ui, |ui| {
+                ScrollArea::vertical().id_salt(("version", version.id)).auto_shrink(false).show(
+                    ui,
+                    |ui| {
+                        colonne(ui, |ui| {
+                            let saisie = &version.saisie;
+                            ui.label(RichText::new(&saisie.titre).heading().strong());
+                            let mut details = Vec::new();
+                            if let Some(jour) = saisie.jour {
+                                details.push(format!(
+                                    "Note journalière du {}",
+                                    jour.format("%d/%m/%Y")
+                                ));
+                            }
+                            if !saisie.categorie.is_empty() {
+                                details.push(saisie.categorie.clone());
+                            }
+                            if !saisie.tags.is_empty() {
+                                details.push(saisie.tags.join(", "));
+                            }
+                            if !details.is_empty() {
+                                ui.label(RichText::new(details.join("  ·  ")).weak());
+                            }
+                            ui.separator();
+                            ui.add_space(8.0);
+                            if document.est_vide() {
+                                let vide = "Cette version est vide.";
+                                ui.label(RichText::new(vide).weak().italics());
+                            }
+                            let lien = document.afficher(ui, &self.images, &self.titres);
+                            actions.extend(lien.map(Action::OuvrirTitre));
+                            ui.add_space(40.0);
+                        });
+                    },
+                );
+            });
+        if let Some(n) = clic {
+            *choisie = n;
+            *document = Document::analyser(&versions[n].saisie.contenu);
         }
     }
 
@@ -803,7 +992,8 @@ impl Application {
                         if editeur.document.est_vide() {
                             ui.label(RichText::new("L'aperçu s'affichera ici.").weak().italics());
                         }
-                        editeur.document.afficher(ui, &self.images);
+                        let choisie = editeur.document.afficher(ui, &self.images, &self.titres);
+                        actions.extend(choisie.map(Action::OuvrirTitre));
                     });
                 });
         }
@@ -841,8 +1031,10 @@ impl Application {
                     editeur.curseur = nouveau_curseur.or(affiche).or(avant);
                     let Some(curseur) = editeur.curseur else { return };
                     match outil {
-                        // Il reste à écrire l'adresse ou le tableau.
-                        Some(Outil::Lien | Outil::Tableau) => editeur.barre_flottante = None,
+                        // Il reste à écrire l'adresse, le titre ou le tableau.
+                        Some(Outil::Lien | Outil::LienPage | Outil::Tableau) => {
+                            editeur.barre_flottante = None
+                        }
                         Some(_) => {}
                         None if sortie.response.drag_stopped() || sortie.response.clicked() => {
                             editeur.barre_flottante = Some(place(curseur).center().x);
@@ -946,7 +1138,9 @@ impl Application {
                 }
                 Dialogue::Supprimer { id, titre } => {
                     ui.label(RichText::new("Supprimer cette page ?").family(gras()).size(18.0));
-                    ui.label(format!("« {titre} » sera définitivement supprimée."));
+                    ui.label(format!(
+                        "« {titre} » sera définitivement supprimée, avec son historique."
+                    ));
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         let rouge = ui.visuals().error_fg_color;
@@ -1105,6 +1299,7 @@ impl eframe::App for Application {
                     Vue::Liste => self.liste(ui, &mut actions),
                     Vue::Lecture(_) => self.lecture(ui, &mut actions),
                     Vue::Edition(_) => self.edition(ui, &mut actions),
+                    Vue::Historique(_) => self.historique(ui, &mut actions),
                 }
             });
 
@@ -1340,6 +1535,26 @@ fn carte(ui: &mut Ui, apercu: &Apercu, actions: &mut Vec<Action>) {
     if reponse.clicked() {
         actions.push(Action::Ouvrir(apercu.id));
     }
+}
+
+/// Explique ce qui n'a pas pu être restauré, car une autre page l'a pris.
+fn ecarts_de_restauration(page: &Page, voulue: &Saisie) -> Vec<String> {
+    let mut lignes = Vec::new();
+    if page.titre != voulue.titre {
+        lignes.push(format!(
+            "Une autre page s'appelle maintenant « {} ». Celle-ci garde donc son titre actuel.",
+            voulue.titre
+        ));
+    }
+    if let Some(jour) = voulue.jour
+        && page.jour != voulue.jour
+    {
+        lignes.push(format!(
+            "Une autre note porte déjà la date du {}. Celle-ci garde donc sa date actuelle.",
+            jour.format("%d/%m/%Y")
+        ));
+    }
+    lignes
 }
 
 fn date_locale(date: DateTime<Utc>) -> String {

@@ -9,7 +9,7 @@
 pub mod echange;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     fmt, io,
     path::{Path, PathBuf},
     time::Duration,
@@ -20,12 +20,12 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_i
 
 use crate::{
     markdown,
-    texte::{extrait, nettoyer, plier},
+    texte::{self, extrait, nettoyer, plier},
 };
 
 /// L'étape `n` fait passer le schéma de la version `n` à la version `n + 1`. Ne
 /// jamais modifier une étape déjà publiée : des bases l'ont déjà suivie.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     "
 CREATE TABLE categories (
     id   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -61,6 +61,21 @@ CREATE INDEX page_tags_tag ON page_tags(tag_id);
     "
 ALTER TABLE pages ADD COLUMN jour DATE;
 CREATE INDEX pages_jour ON pages(jour);
+",
+    // Anciennes versions des pages. La catégorie et les tags y sont écrits en
+    // toutes lettres : ils peuvent avoir disparu du wiki depuis.
+    "
+CREATE TABLE versions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    page_id    INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+    titre      VARCHAR(200) NOT NULL,
+    contenu    TEXT NOT NULL,
+    categorie  VARCHAR(200) NOT NULL, -- vide si la page n'en avait pas
+    tags       TEXT NOT NULL, -- séparés par des virgules
+    jour       DATE,
+    modifie_le BIGINT NOT NULL -- date de cette version, et non de son remplacement
+);
+CREATE INDEX versions_page ON versions(page_id);
 ",
 ];
 const VERSION_SCHEMA: i64 = MIGRATIONS.len() as i64;
@@ -172,6 +187,27 @@ pub struct Page {
     pub modifie_le: DateTime<Utc>,
 }
 
+impl Page {
+    fn saisie(&self) -> Saisie {
+        Saisie {
+            titre: self.titre.clone(),
+            contenu: self.contenu.clone(),
+            categorie: self.categorie.as_ref().map(|c| c.nom.clone()).unwrap_or_default(),
+            tags: self.tags.iter().map(|t| t.nom.clone()).collect(),
+            jour: self.jour,
+        }
+    }
+}
+
+/// Une page telle qu'elle était avant une modification.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Version {
+    pub id: i64,
+    pub saisie: Saisie,
+    /// Date à laquelle cette version avait été enregistrée.
+    pub modifie_le: DateTime<Utc>,
+}
+
 /// Une page dans une liste de résultats.
 #[derive(Clone, Debug)]
 pub struct Apercu {
@@ -253,6 +289,7 @@ impl Base {
     }
 
     /// Crée la page si `id` vaut `None`, la modifie sinon. Renvoie son id.
+    /// L'ancien état d'une page modifiée rejoint son historique.
     pub fn enregistrer(&mut self, id: Option<i64>, saisie: &Saisie) -> Resultat<i64> {
         let (titre, cle) = titre_et_cle(&saisie.titre)?;
         let tx = self.connexion.transaction()?;
@@ -269,6 +306,7 @@ impl Base {
 
         let maintenant = Utc::now().timestamp();
         let contenu_cle = plier(&saisie.contenu);
+        let ancienne = id.map(|id| lire_page(&tx, id)).transpose()?;
         let id = match id {
             None => {
                 tx.execute(
@@ -280,15 +318,12 @@ impl Base {
                 tx.last_insert_rowid()
             }
             Some(id) => {
-                let modifiees = tx.execute(
+                tx.execute(
                     "UPDATE pages SET titre = ?1, cle = ?2, contenu = ?3, contenu_cle = ?4,
                                       categorie_id = NULL, jour = ?5, modifie_le = ?6
                      WHERE id = ?7",
                     params![titre, cle, saisie.contenu, contenu_cle, saisie.jour, maintenant, id],
                 )?;
-                if modifiees == 0 {
-                    return Err(Erreur::PageIntrouvable);
-                }
                 tx.execute("DELETE FROM page_tags WHERE page_id = ?1", [id])?;
                 // Avant de rattacher les étiquettes : la seule page d'une
                 // catégorie peut ainsi en corriger la casse ou les accents.
@@ -298,8 +333,51 @@ impl Base {
         };
 
         rattacher(&tx, id, &saisie.categorie, saisie.tags.iter().map(String::as_str))?;
+        if let Some(ancienne) = ancienne {
+            let saisie = ancienne.saisie();
+            // Enregistrer sans rien changer n'encombre pas l'historique, et la
+            // page garde sa date.
+            if saisie == lire_page(&tx, id)?.saisie() {
+                tx.rollback()?;
+                return Ok(id);
+            }
+            ajouter_version(&tx, id, &saisie, ancienne.modifie_le)?;
+        }
         tx.commit()?;
         Ok(id)
+    }
+
+    /// Anciennes versions d'une page, de la plus récente à la plus ancienne.
+    pub fn versions(&self, page: i64) -> Resultat<Vec<Version>> {
+        let mut versions = lire_versions(&self.connexion, page)?;
+        versions.reverse();
+        Ok(versions)
+    }
+
+    /// Remet une page dans l'état d'une ancienne version. Son état actuel
+    /// rejoint l'historique. Elle garde son titre ou son jour actuel si, depuis,
+    /// une autre page a pris l'ancien.
+    pub fn restaurer(&mut self, page: i64, version: &Version) -> Resultat<()> {
+        let actuelle = self.lire(page)?;
+        let mut saisie = version.saisie.clone();
+        let titre_pris: bool = self.connexion.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pages WHERE cle = ?1 AND id <> ?2)",
+            params![plier(&saisie.titre), page],
+            |l| l.get(0),
+        )?;
+        if titre_pris {
+            saisie.titre = actuelle.titre;
+        }
+        let jour_pris: bool = self.connexion.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pages WHERE jour = ?1 AND id <> ?2)",
+            params![saisie.jour, page],
+            |l| l.get(0),
+        )?;
+        if jour_pris {
+            saisie.jour = actuelle.jour;
+        }
+        self.enregistrer(Some(page), &saisie)?;
+        Ok(())
     }
 
     pub fn supprimer(&mut self, id: i64) -> Resultat<()> {
@@ -322,6 +400,41 @@ impl Base {
                 l.get(0)
             })
             .optional()?)
+    }
+
+    /// Page portant ce titre, sans tenir compte de la casse ni des accents.
+    pub fn page_titree(&self, titre: &str) -> Resultat<Option<i64>> {
+        Ok(self
+            .connexion
+            .query_row("SELECT id FROM pages WHERE cle = ?1", [texte::cle(titre)], |l| l.get(0))
+            .optional()?)
+    }
+
+    /// Clés des titres de toutes les pages.
+    pub fn cles(&self) -> Resultat<HashSet<String>> {
+        let mut requete = self.connexion.prepare_cached("SELECT cle FROM pages")?;
+        let cles = requete.query_map([], |l| l.get(0))?;
+        Ok(cles.collect::<Result<_, _>>()?)
+    }
+
+    /// Id et titre des autres pages qui contiennent un lien vers celle-ci : par
+    /// ordre alphabétique, puis les pages journalières, des plus récentes aux
+    /// plus anciennes.
+    pub fn renvois(&self, page: &Page) -> Resultat<Vec<(i64, String)>> {
+        let cle = texte::cle(&page.titre);
+        let mut requete = self.connexion.prepare_cached(
+            "SELECT id, titre, contenu FROM pages WHERE id <> ?1 AND instr(contenu, '[[')
+             ORDER BY jour IS NOT NULL, jour DESC, cle",
+        )?;
+        let mut lignes = requete.query([page.id])?;
+        let mut renvois = Vec::new();
+        while let Some(ligne) = lignes.next()? {
+            let contenu: String = ligne.get(2)?;
+            if markdown::pages_liees(&contenu).contains(&cle) {
+                renvois.push((ligne.get(0)?, ligne.get(1)?));
+            }
+        }
+        Ok(renvois)
     }
 
     /// Jours qui ont une page journalière.
@@ -463,6 +576,56 @@ fn tags_de(connexion: &Connection, page: i64) -> Resultat<Vec<Etiquette>> {
     )?;
     let lignes = requete.query_map([page], |l| Ok(Etiquette { id: l.get(0)?, nom: l.get(1)? }))?;
     Ok(lignes.collect::<Result<_, _>>()?)
+}
+
+/// Anciennes versions d'une page, dans l'ordre où elles ont été remplacées.
+fn lire_versions(connexion: &Connection, page: i64) -> Resultat<Vec<Version>> {
+    let mut requete = connexion.prepare_cached(
+        "SELECT id, titre, contenu, categorie, tags, jour, modifie_le
+         FROM versions WHERE page_id = ?1 ORDER BY id",
+    )?;
+    let lignes = requete.query_map([page], |l| {
+        let tags: String = l.get(4)?;
+        Ok(Version {
+            id: l.get(0)?,
+            saisie: Saisie {
+                titre: l.get(1)?,
+                contenu: l.get(2)?,
+                categorie: l.get(3)?,
+                tags: separer_tags(&tags),
+                jour: l.get(5)?,
+            },
+            modifie_le: date(l.get(6)?),
+        })
+    })?;
+    Ok(lignes.collect::<Result<_, _>>()?)
+}
+
+fn ajouter_version(
+    tx: &Transaction,
+    page: i64,
+    saisie: &Saisie,
+    modifie_le: DateTime<Utc>,
+) -> Resultat<()> {
+    tx.execute(
+        "INSERT INTO versions (page_id, titre, contenu, categorie, tags, jour, modifie_le)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            page,
+            saisie.titre,
+            saisie.contenu,
+            saisie.categorie,
+            saisie.tags.join(", "),
+            saisie.jour,
+            modifie_le.timestamp()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Tags écrits à la suite, séparés par des virgules.
+pub fn separer_tags(tags: &str) -> Vec<String> {
+    tags.split(',').map(nettoyer).filter(|t| !t.is_empty()).collect()
 }
 
 /// Titre tel qu'il sera enregistré, et sa clé.
@@ -734,6 +897,83 @@ mod tests {
         b.enregistrer(Some(ids[0]), &saisie("B", "", "", &[])).unwrap();
         assert_eq!(b.lire(ids[0]).unwrap().jour, None);
         assert_eq!(b.compter().unwrap().journalieres, 2);
+    }
+
+    #[test]
+    fn historique_et_restauration() {
+        let mut b = base();
+        let id = b.enregistrer(None, &saisie("A", "un", "Cat", &["x", "y"])).unwrap();
+        assert_eq!(b.versions(id).unwrap(), []);
+        // Enregistrer sans rien changer n'ajoute pas de version et garde la date.
+        b.connexion.execute("UPDATE pages SET modifie_le = 1000", []).unwrap();
+        b.enregistrer(Some(id), &saisie(" A ", "un", "Cat", &["y", "x"])).unwrap();
+        assert_eq!(b.versions(id).unwrap(), []);
+        assert_eq!(b.lire(id).unwrap().modifie_le.timestamp(), 1000);
+
+        b.enregistrer(Some(id), &saisie("B", "deux", "", &[])).unwrap();
+        b.enregistrer(Some(id), &saisie("B", "trois", "", &[])).unwrap();
+        let versions = b.versions(id).unwrap();
+        let contenus: Vec<_> = versions.iter().map(|v| v.saisie.contenu.as_str()).collect();
+        assert_eq!(contenus, ["deux", "un"]);
+        assert_eq!(versions[1].saisie, saisie("A", "un", "Cat", &["x", "y"]));
+        assert_eq!(versions[1].modifie_le.timestamp(), 1000);
+        // Un enregistrement refusé n'ajoute pas de version.
+        assert!(b.enregistrer(Some(id), &saisie("", "quatre", "", &[])).is_err());
+        assert_eq!(b.versions(id).unwrap().len(), 2);
+
+        // La catégorie et les tags, disparus entre-temps, reviennent aussi.
+        b.restaurer(id, &versions[1]).unwrap();
+        assert_eq!(b.lire(id).unwrap().saisie(), versions[1].saisie);
+        assert_eq!(chercher(&b, "un"), ["A"]);
+        let apres = b.versions(id).unwrap();
+        assert_eq!((apres.len(), apres[0].saisie.contenu.as_str()), (3, "trois"));
+
+        // L'historique disparaît avec sa page.
+        b.supprimer(id).unwrap();
+        let reste: u32 =
+            b.connexion.query_row("SELECT COUNT(*) FROM versions", [], |l| l.get(0)).unwrap();
+        assert_eq!(reste, 0);
+        assert!(matches!(b.restaurer(id, &versions[0]), Err(Erreur::PageIntrouvable)));
+    }
+
+    #[test]
+    fn restaurer_sans_prendre_le_titre_ni_le_jour_d_une_autre_page() {
+        let mut b = base();
+        let du = |titre: &str, contenu: &str, date: &str| Saisie {
+            jour: Some(jour(date)),
+            ..saisie(titre, contenu, "", &[])
+        };
+        let id = b.enregistrer(None, &du("Été", "avant", "2026-12-27")).unwrap();
+        b.enregistrer(Some(id), &du("Hiver", "après", "2026-12-28")).unwrap();
+        b.enregistrer(None, &du("ete", "", "2026-12-27")).unwrap();
+        let version = b.versions(id).unwrap().remove(0);
+        b.restaurer(id, &version).unwrap();
+        assert_eq!(b.lire(id).unwrap().saisie(), du("Hiver", "avant", "2026-12-28"));
+    }
+
+    #[test]
+    fn liens_entre_pages() {
+        let mut b = base();
+        let ete = b.enregistrer(None, &saisie("Été", "[[Été]] [[Absente]]", "", &[])).unwrap();
+        b.enregistrer(None, &saisie("Zoo", "voir [[ete]]", "", &[])).unwrap();
+        let avril = b.enregistrer(None, &saisie("Avril", "[[ÉTÉ|la suite]]", "", &[])).unwrap();
+        b.enregistrer(None, &saisie("Sans lien", "Été `[[Été]]` [[Hiver]]", "", &[])).unwrap();
+        for (titre, date) in [("Ancienne", "2026-12-01"), ("Récente", "2026-12-28")] {
+            let note = Saisie { jour: Some(jour(date)), ..saisie(titre, "[[Été]]", "", &[]) };
+            b.enregistrer(None, &note).unwrap();
+        }
+        let renvois = |b: &Base| -> Vec<String> {
+            let page = b.lire(ete).unwrap();
+            b.renvois(&page).unwrap().into_iter().map(|(_, titre)| titre).collect()
+        };
+        assert_eq!(renvois(&b), ["Avril", "Zoo", "Récente", "Ancienne"]);
+        b.enregistrer(Some(avril), &saisie("Avril", "", "", &[])).unwrap();
+        assert_eq!(renvois(&b), ["Zoo", "Récente", "Ancienne"]);
+
+        assert_eq!(b.page_titree(" ETE ").unwrap(), Some(ete));
+        assert_eq!(b.page_titree("Absente").unwrap(), None);
+        assert_eq!(b.cles().unwrap().len(), 6);
+        assert!(b.cles().unwrap().contains("ete"));
     }
 
     #[test]
