@@ -4,7 +4,7 @@
 //! d'une image à l'autre, puis ces blocs sont dessinés avec egui.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     path::{Component, Path, PathBuf},
 };
 
@@ -104,6 +104,16 @@ pub fn pages_liees(source: &str) -> HashSet<String> {
             Event::Start(Tag::Link { link_type: LinkType::WikiLink { .. }, dest_url, .. }) => {
                 Some(cle(&dest_url))
             }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Noms des images du wiki que le texte affiche, sans doublon.
+pub fn images(source: &str) -> BTreeSet<String> {
+    evenements(source)
+        .filter_map(|evenement| match evenement {
+            Event::Start(Tag::Image { dest_url, .. }) => nom_image(&dest_url),
             _ => None,
         })
         .collect()
@@ -477,11 +487,25 @@ fn lien_autorise(lien: &str) -> bool {
 
 /// Chemin d'une image, si elle se trouve bien dans le dossier des images.
 fn chemin_image(source: &str, images: &Path) -> Option<PathBuf> {
+    nom_image(source).map(|nom| images.join(nom)).filter(|chemin| chemin.is_file())
+}
+
+/// Nom d'une image du wiki, avec des « / » entre les dossiers. `None` si elle
+/// se trouve ailleurs.
+fn nom_image(source: &str) -> Option<String> {
     let source = source.replace("%20", " ").replace('\\', "/");
-    let relatif = Path::new(&source);
-    let interne = !source.contains(':')
-        && relatif.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
-    interne.then(|| images.join(relatif)).filter(|chemin| chemin.is_file())
+    if source.contains(':') {
+        return None;
+    }
+    let mut parties = Vec::new();
+    for partie in Path::new(&source).components() {
+        match partie {
+            Component::Normal(partie) => parties.push(partie.to_str()?),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!parties.is_empty()).then(|| parties.join("/"))
 }
 
 /// Adresse sous laquelle egui charge un fichier. Un chemin Windows a besoin
@@ -506,7 +530,7 @@ fn afficher_image(ui: &mut Ui, source: &str, description: &str, images: &Path) {
         }
         None => {
             ui.label(RichText::new(format!("[Image introuvable : {source}]")).weak().italics())
-                .on_hover_text("Placez l'image dans le dossier « donnees/images ».");
+                .on_hover_text("Ajoutez l'image avec le bouton « Insérer une image ».");
         }
     }
 }
@@ -756,6 +780,13 @@ mod tests {
         assert!(chemin_image("../secret.png", &images).is_none());
         assert!(chemin_image("absente.png", &images).is_none());
         assert!(chemin_image("https://x.fr/a.png", &images).is_none());
+    }
+
+    #[test]
+    fn images_du_texte() {
+        let source = "![](b.png) ![x](./sous%20dossier\\a.png)\n\n![](b.png) `![](c.png)`\n\n\
+                      ![](https://x.fr/d.png) ![](../e.png) [f](f.png)";
+        assert_eq!(images(source).into_iter().collect::<Vec<_>>(), ["b.png", "sous dossier/a.png"]);
     }
 
     #[test]

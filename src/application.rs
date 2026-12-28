@@ -3,6 +3,9 @@
 use std::{
     collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
+    thread,
+    time::Duration,
 };
 
 use chrono::{DateTime, Local, NaiveDate, Utc};
@@ -15,20 +18,24 @@ use eframe::egui::{
 use crate::{
     apparence::gras,
     base::{
-        Apercu, Base, Etiquette, Filtre, FiltreCategorie, LIMITE_RESULTATS, Nombres, Ordre, Page,
-        Resultat, Saisie, Version,
+        Apercu, Base, Erreur, Etiquette, Filtre, FiltreCategorie, LIMITE_RESULTATS, Nombres, Ordre,
+        Page, Resultat, Saisie, Version,
         echange::{self, Bilan, Import, Mode},
+        en_ligne::{Reglages, Securite},
         separer_tags,
     },
     calendrier::{self, Choix as ChoixDuJour},
-    images,
-    markdown::Document,
+    connexion, images,
+    markdown::{self, Document},
     outils::{self, Outil},
     texte::{nettoyer, plier},
 };
 
 const LARGEUR_LECTURE: f32 = 840.0;
+const LARGEUR_ETIQUETTE: f32 = 104.0;
 const CONTENU: &str = "contenu";
+/// Une opération plus courte se fait sans afficher de message d'attente.
+const ATTENTE_DISCRETE: Duration = Duration::from_millis(150);
 const NOUVELLE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
 const PAGE_DU_JOUR: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::J);
 const CHERCHER: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
@@ -39,6 +46,8 @@ enum Vue {
     Lecture(Box<Lecture>),
     Edition(Box<Editeur>),
     Historique(Box<Historique>),
+    /// La base en ligne est choisie, mais pas encore joignable.
+    Deconnectee,
 }
 
 struct Lecture {
@@ -190,11 +199,71 @@ enum Action {
     Exporter,
     /// Choisir un fichier, puis demander confirmation avant de l'importer.
     Importer,
+    /// Saisir les réglages de la base en ligne.
+    ReglerConnexion,
+    UtiliserBaseLocale,
     Quitter,
+}
+
+/// Saisie des réglages de la base en ligne.
+struct Formulaire {
+    reglages: Reglages,
+    port: String,
+    mot_de_passe: String,
+    retenir: bool,
+    erreur: Option<String>,
+}
+
+impl Formulaire {
+    fn nouveau(choix: &connexion::Choix) -> Self {
+        Self {
+            reglages: choix.reglages.clone(),
+            port: choix.reglages.port.to_string(),
+            mot_de_passe: choix.mot_de_passe().unwrap_or_default(),
+            retenir: true,
+            erreur: None,
+        }
+    }
+
+    /// Réglages saisis, ou ce qu'il faut corriger.
+    fn verifier(&self) -> Result<Reglages, &'static str> {
+        let reglages = Reglages {
+            serveur: self.reglages.serveur.trim().to_owned(),
+            port: self.port.trim().parse().unwrap_or(0),
+            base: self.reglages.base.trim().to_owned(),
+            utilisateur: self.reglages.utilisateur.trim().to_owned(),
+            securite: self.reglages.securite,
+        };
+        if reglages.serveur.is_empty() {
+            Err("Indiquez l'adresse du serveur.")
+        } else if reglages.port == 0 {
+            Err("Le port doit être un nombre entre 1 et 65535.")
+        } else if reglages.base.is_empty() {
+            Err("Indiquez le nom de la base.")
+        } else if reglages.utilisateur.is_empty() {
+            Err("Indiquez l'utilisateur.")
+        } else {
+            Ok(reglages)
+        }
+    }
+}
+
+/// Ce que l'interface fait du résultat d'une longue opération.
+type Suite = Box<dyn FnOnce(&mut Application) + Send>;
+
+/// Une longue opération, menée sans figer la fenêtre.
+struct Tache {
+    texte: String,
+    suite: Receiver<Suite>,
 }
 
 enum Dialogue {
     Parametres,
+    Connexion(Box<Formulaire>),
+    /// Proposer de copier les pages de ce PC dans une base en ligne vide.
+    CopierVersEnLigne {
+        pages: u32,
+    },
     Abandonner(Action),
     Supprimer {
         id: i64,
@@ -209,9 +278,17 @@ enum Dialogue {
 }
 
 pub struct Application {
+    ctx: Context,
     base: Base,
+    /// Dossier de la base de ce PC et des réglages.
+    donnees: PathBuf,
+    /// Images de la base utilisée.
     images: PathBuf,
     sauvegardes: PathBuf,
+    choix: connexion::Choix,
+    tache: Option<Tache>,
+    /// Contenu affiché dont les images sont peut-être à télécharger.
+    images_a_verifier: Option<String>,
     vue: Vue,
     filtre: Filtre,
     resultats: Vec<Apercu>,
@@ -230,11 +307,17 @@ pub struct Application {
 }
 
 impl Application {
-    pub fn new(base: Base, donnees: &Path) -> Self {
+    /// `base` est celle de ce PC.
+    pub fn new(base: Base, donnees: PathBuf, ctx: &Context) -> Self {
         let mut application = Self {
+            ctx: ctx.clone(),
             base,
             images: donnees.join("images"),
             sauvegardes: donnees.join("sauvegardes"),
+            donnees,
+            choix: connexion::Choix::default(),
+            tache: None,
+            images_a_verifier: None,
             vue: Vue::Liste,
             filtre: Filtre::default(),
             resultats: Vec::new(),
@@ -248,8 +331,219 @@ impl Application {
             erreur: None,
             fermeture_confirmee: false,
         };
-        application.actualiser();
+        let choix = connexion::Choix::lire(&application.donnees);
+        application.choix = application.retenir_erreur(choix).unwrap_or_default();
+        if application.choix.en_ligne {
+            application.vue = Vue::Deconnectee;
+            application.reconnecter();
+        } else {
+            application.actualiser();
+        }
         application
+    }
+
+    /// Mène `travail` à part, puis applique son résultat. En attendant, un
+    /// message s'affiche et l'interface est bloquée.
+    fn lancer<S>(&mut self, texte: impl Into<String>, travail: impl FnOnce() -> S + Send + 'static)
+    where
+        S: FnOnce(&mut Self) + Send + 'static,
+    {
+        let (envoi, suite) = mpsc::channel::<Suite>();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            // Échoue seulement si l'application se ferme.
+            let _ = envoi.send(Box::new(travail()));
+            ctx.request_repaint();
+        });
+        match suite.recv_timeout(ATTENTE_DISCRETE) {
+            Ok(suite) => suite(self),
+            Err(RecvTimeoutError::Timeout) => {
+                self.tache = Some(Tache { texte: texte.into(), suite });
+            }
+            Err(RecvTimeoutError::Disconnected) => panic!("une opération s'est arrêtée"),
+        }
+    }
+
+    /// Comme [`Self::lancer`], pour un travail qui se sert de la base.
+    fn lancer_avec_base<T: Send + 'static>(
+        &mut self,
+        texte: impl Into<String>,
+        travail: impl FnOnce(&Base) -> Resultat<T> + Send + 'static,
+        suite: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        let Some(absente) = self.retenir_erreur(Base::absente()) else { return };
+        let base = std::mem::replace(&mut self.base, absente);
+        self.lancer(texte, move || {
+            let resultat = travail(&base);
+            move |application: &mut Self| {
+                application.base = base;
+                match application.retenir_erreur(resultat) {
+                    Some(valeur) => suite(application, valeur),
+                    // Sinon, il cacherait l'erreur.
+                    None => application.dialogue = None,
+                }
+            }
+        });
+    }
+
+    fn suivre_tache(&mut self) {
+        let Some(tache) = &self.tache else { return };
+        match tache.suite.try_recv() {
+            Ok(suite) => {
+                self.tache = None;
+                suite(self);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => panic!("une opération s'est arrêtée"),
+        }
+    }
+
+    // --------------------------------------------------------- Base en ligne
+
+    /// Se connecte avec les derniers réglages.
+    fn reconnecter(&mut self) {
+        self.erreur = None;
+        match self.choix.mot_de_passe() {
+            Some(mot_de_passe) => {
+                let reglages = self.choix.reglages.clone();
+                self.connecter(reglages, mot_de_passe, |application, resultat| match resultat {
+                    Ok(base) => application.passer_en_ligne(base),
+                    Err(erreur) => application.erreur = Some(erreur.to_string()),
+                });
+            }
+            None => self.regler_connexion(),
+        }
+    }
+
+    fn regler_connexion(&mut self) {
+        self.dialogue = Some(Dialogue::Connexion(Box::new(Formulaire::nouveau(&self.choix))));
+    }
+
+    /// Se connecte avec les réglages saisis, et les garde s'ils sont bons.
+    fn valider_connexion(&mut self, mut formulaire: Box<Formulaire>) {
+        let reglages = match formulaire.verifier() {
+            Ok(reglages) => reglages,
+            Err(erreur) => {
+                formulaire.erreur = Some(erreur.to_owned());
+                self.dialogue = Some(Dialogue::Connexion(formulaire));
+                return;
+            }
+        };
+        let mot_de_passe = formulaire.mot_de_passe.clone();
+        self.connecter(
+            reglages.clone(),
+            mot_de_passe,
+            move |application, resultat| match resultat {
+                Ok(base) => {
+                    let mot_de_passe =
+                        formulaire.retenir.then_some(formulaire.mot_de_passe.as_str());
+                    application.choix = connexion::Choix::en_ligne(reglages, mot_de_passe);
+                    application.passer_en_ligne(base);
+                    let resultat = application.choix.ecrire(&application.donnees);
+                    application.retenir_erreur(resultat);
+                    application.proposer_copie();
+                }
+                Err(erreur) => {
+                    formulaire.erreur = Some(erreur.to_string());
+                    application.dialogue = Some(Dialogue::Connexion(formulaire));
+                }
+            },
+        );
+    }
+
+    fn connecter(
+        &mut self,
+        reglages: Reglages,
+        mot_de_passe: String,
+        suite: impl FnOnce(&mut Self, Resultat<Base>) + Send + 'static,
+    ) {
+        self.lancer(format!("Connexion à {}…", reglages.serveur), move || {
+            let base = Base::ouvrir_en_ligne(&reglages, &mot_de_passe);
+            move |application: &mut Self| suite(application, base)
+        });
+    }
+
+    fn passer_en_ligne(&mut self, base: Base) {
+        let dossier = self.choix.reglages.nom_de_dossier();
+        self.changer_de_base(base, self.donnees.join("images-en-ligne").join(dossier));
+    }
+
+    fn utiliser_base_locale(&mut self) {
+        let base = Base::ouvrir(&self.donnees.join("wiki.db"));
+        let Some(base) = self.retenir_erreur(base) else { return };
+        self.changer_de_base(base, self.donnees.join("images"));
+        self.choix.en_ligne = false;
+        let resultat = self.choix.ecrire(&self.donnees);
+        self.retenir_erreur(resultat);
+    }
+
+    fn changer_de_base(&mut self, base: Base, images: PathBuf) {
+        self.base = base;
+        self.images = images;
+        self.filtre = Filtre::default();
+        self.vue = Vue::Liste;
+        self.dialogue = None;
+        self.actualiser();
+    }
+
+    /// Une base en ligne toute neuve est vide : les pages de ce PC peuvent y
+    /// être copiées.
+    fn proposer_copie(&mut self) {
+        if self.erreur.is_some() || self.nombres.total > 0 {
+            return;
+        }
+        let locale = Base::ouvrir(&self.donnees.join("wiki.db")).and_then(|b| b.compter());
+        if let Some(nombres) = self.retenir_erreur(locale)
+            && nombres.total > 0
+        {
+            self.dialogue = Some(Dialogue::CopierVersEnLigne { pages: nombres.total });
+        }
+    }
+
+    fn copier_vers_en_ligne(&mut self) {
+        let (donnees, images) = (self.donnees.clone(), self.images.clone());
+        self.lancer_avec_base(
+            "Copie de vos pages dans la base en ligne…",
+            move |base| {
+                let locale = Base::ouvrir(&donnees.join("wiki.db"))?;
+                let copie = donnees.join("copie-vers-en-ligne.db");
+                echange::exporter(&locale, &donnees.join("images"), &copie)?;
+                let bilan = Import::preparer(base, &copie)
+                    .and_then(|import| import.fusionner(base, &images, Mode::Ajouter));
+                // Un reste de copie ne gêne pas : la prochaine le remplacera.
+                let _ = std::fs::remove_file(&copie);
+                bilan
+            },
+            |application, bilan| {
+                application.actualiser();
+                let mut lignes = decrire(&bilan, Temps::Passe);
+                lignes.push("Les pages de ce PC n'ont pas changé.".to_owned());
+                application.dialogue =
+                    Some(Dialogue::Information { titre: "Copie terminée", lignes });
+            },
+        );
+    }
+
+    /// Télécharge les images de la page affichée que ce PC n'a pas encore.
+    fn verifier_images(&mut self) {
+        if self.tache.is_some() {
+            return;
+        }
+        let Some(contenu) = self.images_a_verifier.take() else { return };
+        if !self.base.est_en_ligne() {
+            return;
+        }
+        let noms: Vec<String> = markdown::images(&contenu).into_iter().collect();
+        let manquantes = self.base.images_a_telecharger(&self.images, &noms);
+        let Some(manquantes) = self.retenir_erreur(manquantes).filter(|m| !m.is_empty()) else {
+            return;
+        };
+        let images = self.images.clone();
+        self.lancer_avec_base(
+            "Téléchargement des images…",
+            move |base| base.telecharger_images(&images, &manquantes),
+            |application, ()| application.ctx.forget_all_images(),
+        );
     }
 
     /// Recharge les listes depuis la base.
@@ -302,9 +596,21 @@ impl Application {
         self.erreur = None;
         match action {
             Action::Lister(filtre) => {
+                // Pendant la frappe d'une recherche, le reste n'est pas relu :
+                // une base en ligne répond moins vite.
+                let frappe = matches!(self.vue, Vue::Liste)
+                    && filtre.texte != self.filtre.texte
+                    && filtre == Filtre { texte: filtre.texte.clone(), ..self.filtre.clone() };
                 self.filtre = filtre;
                 self.vue = Vue::Liste;
-                self.actualiser();
+                if frappe {
+                    let resultats = self.base.rechercher(&self.filtre);
+                    if let Some(resultats) = self.retenir_erreur(resultats) {
+                        self.resultats = resultats;
+                    }
+                } else {
+                    self.actualiser();
+                }
             }
             Action::Ouvrir(id) => self.ouvrir(id),
             Action::OuvrirJour(jour) => {
@@ -342,12 +648,14 @@ impl Application {
             Action::Modifier(id) => {
                 let page = self.base.lire(id);
                 if let Some(page) = self.retenir_erreur(page) {
+                    self.images_a_verifier = Some(page.contenu.clone());
                     self.editer(Editeur::modifier(&page), ctx);
                 }
             }
             Action::VoirHistorique(id) => {
                 let lu = self.base.lire(id).and_then(|page| Ok((page, self.base.versions(id)?)));
                 if let Some((page, versions)) = self.retenir_erreur(lu) {
+                    self.images_a_verifier = versions.first().map(|v| v.saisie.contenu.clone());
                     let document = versions
                         .first()
                         .map(|v| Document::analyser(&v.saisie.contenu))
@@ -368,12 +676,17 @@ impl Application {
             Action::Importer => {
                 let choix = choisir_fichier(fenetre).set_title("Importer une base").pick_file();
                 if let Some(fichier) = choix {
-                    let import = Import::preparer(&mut self.base, &fichier);
-                    if let Some(import) = self.retenir_erreur(import) {
-                        self.dialogue = Some(Dialogue::Importer(Box::new(import)));
-                    }
+                    self.lancer_avec_base(
+                        "Lecture du fichier…",
+                        move |base| Import::preparer(base, &fichier),
+                        |application, import| {
+                            application.dialogue = Some(Dialogue::Importer(Box::new(import)));
+                        },
+                    );
                 }
             }
+            Action::ReglerConnexion => self.regler_connexion(),
+            Action::UtiliserBaseLocale => self.utiliser_base_locale(),
             Action::Quitter => {
                 self.fermeture_confirmee = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -393,6 +706,7 @@ impl Application {
             let renvois = self.base.renvois(&page);
             let renvois = self.retenir_erreur(renvois).unwrap_or_default();
             let document = Document::analyser(&page.contenu);
+            self.images_a_verifier = Some(page.contenu.clone());
             self.vue = Vue::Lecture(Box::new(Lecture { page, document, renvois }));
         }
     }
@@ -421,35 +735,58 @@ impl Application {
             .set_file_name(Local::now().format("wiki %Y-%m-%d.db").to_string())
             .save_file();
         let Some(fichier) = choix else { return };
-        let resultat = echange::exporter(&self.base, &self.images, &fichier);
-        if let Some((pages, images)) = self.retenir_erreur(resultat) {
-            self.dialogue = Some(Dialogue::Information {
-                titre: "Export terminé",
-                lignes: vec![
-                    format!("Le fichier contient {}.", contenu_du_fichier(pages, images)),
-                    fichier.display().to_string(),
-                ],
-            });
+        // Vérifié ici aussi, car la base en ligne ne sait rien de ce fichier.
+        if est_le_meme_fichier(&fichier, &self.donnees.join("wiki.db")) {
+            self.retenir_erreur::<()>(Err(Erreur::FichierDuWiki));
+            return;
         }
+        let images = self.images.clone();
+        let destination = fichier.clone();
+        self.lancer_avec_base(
+            "Export en cours…",
+            move |base| echange::exporter(base, &images, &destination),
+            move |application, (pages, images)| {
+                application.dialogue = Some(Dialogue::Information {
+                    titre: "Export terminé",
+                    lignes: vec![
+                        format!("Le fichier contient {}.", contenu_du_fichier(pages, images)),
+                        fichier.display().to_string(),
+                    ],
+                });
+            },
+        );
     }
 
-    fn importer(&mut self, import: &Import, mode: Mode, ctx: &Context) {
-        let resultat = import.appliquer(&mut self.base, &self.images, &self.sauvegardes, mode);
-        // Même après un échec, des images ont pu changer.
-        ctx.forget_all_images();
-        if let Some((bilan, sauvegarde)) = self.retenir_erreur(resultat) {
-            self.filtre = Filtre::default();
-            self.vue = Vue::Liste;
-            self.actualiser();
-            let mut lignes = decrire(&bilan, Temps::Passe);
-            lignes.push(format!("Votre ancien wiki est sauvegardé dans {}", sauvegarde.display()));
-            self.dialogue = Some(Dialogue::Information { titre: "Import terminé", lignes });
-        }
+    fn importer(&mut self, import: Box<Import>, mode: Mode) {
+        let (images, sauvegardes) = (self.images.clone(), self.sauvegardes.clone());
+        self.lancer_avec_base(
+            "Import en cours…",
+            move |base| {
+                // Un échec n'arrête pas ici : des images ont pu changer.
+                Ok(import.appliquer(base, &images, &sauvegardes, mode))
+            },
+            |application, resultat| {
+                application.ctx.forget_all_images();
+                let Some((bilan, sauvegarde)) = application.retenir_erreur(resultat) else {
+                    return;
+                };
+                application.filtre = Filtre::default();
+                application.vue = Vue::Liste;
+                application.actualiser();
+                let mut lignes = decrire(&bilan, Temps::Passe);
+                lignes.push(format!(
+                    "Votre ancien wiki est sauvegardé dans {}",
+                    sauvegarde.display()
+                ));
+                application.dialogue =
+                    Some(Dialogue::Information { titre: "Import terminé", lignes });
+            },
+        );
     }
 
     /// Fait choisir des images, les copie avec les données du wiki, puis les
     /// insère dans la page en cours d'édition.
-    fn choisir_images(&mut self, ctx: &Context, fenetre: &eframe::Frame) {
+    fn choisir_images(&mut self, fenetre: &eframe::Frame) {
         let choix = rfd::FileDialog::new()
             .set_parent(fenetre)
             .set_title("Insérer des images")
@@ -457,18 +794,27 @@ impl Application {
             .pick_files();
         let Some(fichiers) = choix else { return };
         self.erreur = None;
-        // Une image refusée n'empêche pas d'insérer les autres.
-        let mut ajoutees = Vec::new();
-        for fichier in fichiers {
-            let image = images::ajouter(&self.images, &fichier);
-            ajoutees.extend(self.retenir_erreur(image));
-        }
-        if let Vue::Edition(editeur) = &mut self.vue
-            && !ajoutees.is_empty()
-        {
-            editeur.images_choisies = Some(ajoutees.join("\n\n"));
-        }
-        ctx.request_repaint();
+        let images = self.images.clone();
+        self.lancer_avec_base(
+            "Ajout des images…",
+            move |base| {
+                // Une image refusée n'empêche pas d'insérer les autres.
+                let ajouts = fichiers.iter().map(|f| images::ajouter(base, &images, f));
+                Ok(ajouts.collect::<Vec<_>>())
+            },
+            |application, ajouts| {
+                let mut ajoutees = Vec::new();
+                for ajout in ajouts {
+                    ajoutees.extend(application.retenir_erreur(ajout));
+                }
+                if let Vue::Edition(editeur) = &mut application.vue
+                    && !ajoutees.is_empty()
+                {
+                    editeur.images_choisies = Some(ajoutees.join("\n\n"));
+                }
+                application.ctx.request_repaint();
+            },
+        );
     }
 
     /// Enregistre la page en cours d'édition. Renvoie `false` en cas d'échec,
@@ -546,6 +892,15 @@ impl Application {
             // Hors de la liste, rien n'est surligné : un clic y ramène.
             let dans_la_liste = matches!(self.vue, Vue::Liste);
             let journal = self.filtre.journal.is_some();
+
+            if self.base.est_en_ligne() {
+                titre_de_section(ui, "Base en ligne");
+                let Reglages { serveur, base, .. } = &self.choix.reglages;
+                ui.add(
+                    Label::new(RichText::new(format!("{base} sur {serveur}")).weak()).truncate(),
+                );
+                ui.add_space(18.0);
+            }
 
             titre_de_section(ui, "Journal");
             let choisie = dans_la_liste && journal;
@@ -666,6 +1021,30 @@ impl Application {
                     ui.add_space(4.0);
                 }
             });
+        });
+    }
+
+    fn deconnectee(&mut self, ui: &mut Ui) {
+        ui.add_space(60.0);
+        ui.vertical_centered(|ui| {
+            ui.heading("La base en ligne n'est pas connectée");
+            let Reglages { serveur, base, .. } = &self.choix.reglages;
+            ui.label(format!("{base} sur {serveur}"));
+            ui.add_space(10.0);
+            if ui.add(bouton_principal(ui, "Réessayer")).clicked() {
+                self.reconnecter();
+            }
+            if ui.button("Modifier la connexion…").clicked() {
+                self.regler_connexion();
+            }
+            if ui
+                .button("Utiliser la base de ce PC")
+                .on_hover_text("Les pages de la base en ligne n'y sont pas")
+                .clicked()
+            {
+                self.erreur = None;
+                self.utiliser_base_locale();
+            }
         });
     }
 
@@ -868,6 +1247,7 @@ impl Application {
         if let Some(n) = clic {
             *choisie = n;
             *document = Document::analyser(&versions[n].saisie.contenu);
+            self.images_a_verifier = Some(versions[n].saisie.contenu.clone());
         }
     }
 
@@ -1064,7 +1444,7 @@ impl Application {
                 });
             });
 
-        if enregistrer {
+        if enregistrer && self.tache.is_none() {
             self.enregistrer();
         }
     }
@@ -1077,9 +1457,22 @@ impl Application {
             Executer(Action),
             EnregistrerPuis(Action),
             Importer(Mode),
+            Connecter,
+            Copier,
         }
 
-        let Some(dialogue) = &self.dialogue else { return };
+        if let Some(tache) = &self.tache {
+            let cadre = Frame::popup(&ctx.global_style()).inner_margin(20);
+            Modal::new(Id::unique("tache")).frame(cadre).show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.add(Label::new(&tache.texte).wrap());
+                });
+            });
+            return;
+        }
+        let Some(dialogue) = &mut self.dialogue else { return };
         let mut choix = None;
         let cadre = Frame::popup(&ctx.global_style()).inner_margin(20);
         let modal = Modal::new(Id::unique("dialogue")).frame(cadre).show(ctx, |ui| {
@@ -1088,6 +1481,32 @@ impl Application {
                 Dialogue::Parametres => {
                     ui.label(RichText::new("Paramètres").family(gras()).size(18.0));
                     ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Emplacement du wiki");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let fenetre_parametres = ui.layer_id();
+                            let en_ligne = self.base.est_en_ligne();
+                            ComboBox::from_id_salt("emplacement")
+                                .selected_text(if en_ligne {
+                                    "Base en ligne (MySQL)"
+                                } else {
+                                    "Ce PC"
+                                })
+                                .width(200.0)
+                                .show_ui(ui, |ui| {
+                                    ui.ctx().set_sublayer(fenetre_parametres, ui.layer_id());
+                                    if ui.selectable_label(!en_ligne, "Ce PC").clicked() && en_ligne
+                                    {
+                                        choix = Some(Choix::Demander(Action::UtiliserBaseLocale));
+                                    }
+                                    let texte = "Base en ligne (MySQL)…";
+                                    if ui.selectable_label(en_ligne, texte).clicked() {
+                                        choix = Some(Choix::Demander(Action::ReglerConnexion));
+                                    }
+                                });
+                        });
+                    });
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label("Base de données");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1116,6 +1535,39 @@ impl Application {
                                 choix = Some(Choix::Rester);
                             }
                         });
+                    });
+                }
+                Dialogue::Connexion(formulaire) => {
+                    let mut valider = false;
+                    formulaire_de_connexion(ui, formulaire, &mut valider);
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        valider |= ui.add(bouton_principal(ui, "Se connecter")).clicked();
+                        if ui.button("Annuler").clicked() {
+                            choix = Some(Choix::Rester);
+                        }
+                    });
+                    if valider {
+                        choix = Some(Choix::Connecter);
+                    }
+                }
+                Dialogue::CopierVersEnLigne { pages } => {
+                    let titre = "Copier vos pages en ligne ?";
+                    ui.label(RichText::new(titre).family(gras()).size(18.0));
+                    ui.label(format!(
+                        "La base en ligne est vide, et ce PC contient {}. Voulez-vous y copier vos \
+                         pages, leur historique et leurs images ?",
+                        accorder(*pages as usize, "page", "pages")
+                    ));
+                    ui.label("Rien ne sera supprimé de ce PC.");
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(bouton_principal(ui, "Copier")).clicked() {
+                            choix = Some(Choix::Copier);
+                        }
+                        if ui.button("Commencer avec une base vide").clicked() {
+                            choix = Some(Choix::Rester);
+                        }
                     });
                 }
                 Dialogue::Abandonner(action) => {
@@ -1207,7 +1659,7 @@ impl Application {
                 Dialogue::Information { titre, lignes } => {
                     ui.label(RichText::new(*titre).family(gras()).size(18.0));
                     for ligne in lignes {
-                        ui.add(Label::new(ligne).wrap());
+                        ui.add(Label::new(&*ligne).wrap());
                     }
                     ui.add_space(12.0);
                     if ui.add(bouton_principal(ui, "OK")).clicked() {
@@ -1240,9 +1692,15 @@ impl Application {
                     self.executer(action, ctx, fenetre);
                 }
             }
+            Choix::Connecter => {
+                if let Some(Dialogue::Connexion(formulaire)) = dialogue {
+                    self.valider_connexion(formulaire);
+                }
+            }
+            Choix::Copier => self.copier_vers_en_ligne(),
             Choix::Importer(mode) => {
                 if let Some(Dialogue::Importer(import)) = dialogue {
-                    self.importer(&import, mode, ctx);
+                    self.importer(import, mode);
                 }
             }
         }
@@ -1253,6 +1711,7 @@ impl eframe::App for Application {
     fn ui(&mut self, ui: &mut Ui, fenetre: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut actions = Vec::new();
+        self.suivre_tache();
 
         if ctx.input(|i| i.viewport().close_requested())
             && !self.fermeture_confirmee
@@ -1263,7 +1722,7 @@ impl eframe::App for Application {
         }
 
         // Un dialogue ouvert bloque la souris, mais pas les raccourcis clavier.
-        let bloque = self.dialogue.is_some();
+        let bloque = self.dialogue.is_some() || self.tache.is_some();
         let contenu = |ui: &mut Ui| {
             if bloque {
                 ui.disable();
@@ -1271,20 +1730,23 @@ impl eframe::App for Application {
         };
 
         let fond = ui.visuals().panel_fill;
-        Panel::top("haut")
-            .frame(Frame::new().fill(fond).inner_margin(Margin::symmetric(16, 10)))
-            .show(ui, |ui| {
-                contenu(ui);
-                self.barre_du_haut(ui, &mut actions);
-            });
-        Panel::left("lateral")
-            .default_size(230.0)
-            .size_range(170.0..=360.0)
-            .frame(Frame::new().fill(fond).inner_margin(Margin::symmetric(12, 12)))
-            .show(ui, |ui| {
-                contenu(ui);
-                self.panneau_lateral(ui, &mut actions);
-            });
+        // Sans base, il n'y a rien à chercher ni à créer.
+        if !matches!(self.vue, Vue::Deconnectee) {
+            Panel::top("haut")
+                .frame(Frame::new().fill(fond).inner_margin(Margin::symmetric(16, 10)))
+                .show(ui, |ui| {
+                    contenu(ui);
+                    self.barre_du_haut(ui, &mut actions);
+                });
+            Panel::left("lateral")
+                .default_size(230.0)
+                .size_range(170.0..=360.0)
+                .frame(Frame::new().fill(fond).inner_margin(Margin::symmetric(12, 12)))
+                .show(ui, |ui| {
+                    contenu(ui);
+                    self.panneau_lateral(ui, &mut actions);
+                });
+        }
         let fond = ui.visuals().extreme_bg_color;
         CentralPanel::default()
             .frame(Frame::new().fill(fond).inner_margin(Margin::symmetric(20, 14)))
@@ -1300,14 +1762,16 @@ impl eframe::App for Application {
                     Vue::Lecture(_) => self.lecture(ui, &mut actions),
                     Vue::Edition(_) => self.edition(ui, &mut actions),
                     Vue::Historique(_) => self.historique(ui, &mut actions),
+                    Vue::Deconnectee => self.deconnectee(ui),
                 }
             });
 
         if let Vue::Edition(editeur) = &mut self.vue
             && std::mem::take(&mut editeur.image_demandee)
         {
-            self.choisir_images(&ctx, fenetre);
+            self.choisir_images(fenetre);
         }
+        self.verifier_images();
         self.afficher_dialogue(&ctx, fenetre);
         if !bloque && let Some(action) = actions.into_iter().next() {
             self.demander(action, &ctx, fenetre);
@@ -1321,6 +1785,11 @@ impl eframe::App for Application {
 /// tant qu'elle est ouverte.
 fn choisir_fichier(fenetre: &eframe::Frame) -> rfd::FileDialog {
     rfd::FileDialog::new().set_parent(fenetre).add_filter("Base du wiki", &["db"])
+}
+
+fn est_le_meme_fichier(a: &Path, b: &Path) -> bool {
+    let reel = |chemin: &Path| std::fs::canonicalize(chemin).ok();
+    reel(a).is_some_and(|a| Some(a) == reel(b))
 }
 
 fn accorder(nombre: usize, un: &str, plusieurs: &str) -> String {
@@ -1443,16 +1912,70 @@ fn champ(ui: &mut Ui, nom: &str, contenu: impl FnOnce(&mut Ui) -> egui::Response
     ui.horizontal(|ui| {
         let etiquette = ui
             .allocate_ui_with_layout(
-                egui::vec2(80.0, 28.0),
+                egui::vec2(LARGEUR_ETIQUETTE, 28.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.set_min_width(80.0);
+                    ui.set_min_width(LARGEUR_ETIQUETTE);
                     ui.label(nom)
                 },
             )
             .inner;
         contenu(ui).labelled_by(etiquette.id);
     });
+}
+
+/// `valider` passe à vrai quand l'utilisateur appuie sur Entrée.
+fn formulaire_de_connexion(ui: &mut Ui, formulaire: &mut Formulaire, valider: &mut bool) {
+    let nom = |securite| match securite {
+        Securite::Verifiee => "Chiffrée, certificat vérifié",
+        Securite::SansVerification => "Chiffrée, certificat non vérifié",
+        Securite::Aucune => "Non chiffrée",
+    };
+    ui.label(RichText::new("Base en ligne (MySQL)").family(gras()).size(18.0));
+    ui.label("Vos pages seront lues et enregistrées sur ce serveur MySQL ou MariaDB.");
+    ui.add_space(8.0);
+
+    let fenetre = ui.layer_id();
+    let Formulaire { reglages, port, mot_de_passe, retenir, erreur } = formulaire;
+    let mut ligne = |ui: &mut Ui, nom: &str, texte: &mut String, exemple: &str, secret| {
+        champ(ui, nom, |ui| {
+            let reponse = ui.add(
+                saisie(texte).password(secret).hint_text(exemple).desired_width(f32::INFINITY),
+            );
+            *valider |= reponse.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            reponse
+        });
+    };
+    ligne(ui, "Serveur", &mut reglages.serveur, "sql.exemple.fr ou 192.168.1.20", false);
+    ligne(ui, "Port", port, "3306", false);
+    ligne(ui, "Base", &mut reglages.base, "Nom d'une base déjà créée", false);
+    ligne(ui, "Utilisateur", &mut reglages.utilisateur, "", false);
+    ligne(ui, "Mot de passe", mot_de_passe, "", true);
+    champ(ui, "Connexion", |ui| {
+        ComboBox::from_id_salt("securite")
+            .selected_text(nom(reglages.securite))
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                ui.ctx().set_sublayer(fenetre, ui.layer_id());
+                for securite in [Securite::Verifiee, Securite::SansVerification, Securite::Aucune] {
+                    ui.selectable_value(&mut reglages.securite, securite, nom(securite));
+                }
+            })
+            .response
+    });
+    if reglages.securite == Securite::Aucune {
+        ui.label(
+            RichText::new(
+                "Vos pages circuleront en clair. À réserver à un serveur de votre réseau local.",
+            )
+            .weak(),
+        );
+    }
+    ui.checkbox(retenir, "Retenir le mot de passe sur ce PC");
+    if let Some(erreur) = erreur {
+        ui.add_space(4.0);
+        ui.add(Label::new(RichText::new(&*erreur).color(ui.visuals().error_fg_color)).wrap());
+    }
 }
 
 /// Colonne centrée, assez étroite pour rester lisible sur un grand écran.

@@ -5,6 +5,7 @@ mod apparence;
 mod application;
 mod base;
 mod calendrier;
+mod connexion;
 mod images;
 mod markdown;
 mod outils;
@@ -56,7 +57,7 @@ fn lancer() -> Result<(), Box<dyn Error>> {
         Box::new(|cc| {
             apparence::installer(&cc.egui_ctx);
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            Ok(Box::new(application::Application::new(base, &donnees)))
+            Ok(Box::new(application::Application::new(base, donnees, &cc.egui_ctx)))
         }),
     )
     .map_err(|e| format!("Impossible d'ouvrir la fenêtre :\n\n{e}").into())

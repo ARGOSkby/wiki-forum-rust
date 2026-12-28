@@ -11,19 +11,17 @@ use std::{
 };
 
 use chrono::Local;
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use tempfile::NamedTempFile;
 
 use super::*;
 use crate::images::EXTENSIONS;
 
 const TABLE_IMAGES: &str = "
-DROP TABLE IF EXISTS images;
 CREATE TABLE images (
     nom     VARCHAR(255) PRIMARY KEY, -- chemin relatif, séparé par des « / »
     contenu LONGBLOB NOT NULL
-);
-";
+)";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
@@ -61,23 +59,40 @@ pub fn exporter(base: &Base, images: &Path, destination: &Path) -> Resultat<(u32
     let chemin = provisoire.to_str().ok_or_else(|| {
         Erreur::Fichier(destination.into(), io::Error::from(io::ErrorKind::InvalidFilename))
     })?;
-    base.connexion.execute("VACUUM INTO ?1", [chemin])?;
-
-    let mut copie = Connection::open(&provisoire)?;
-    let tx = copie.transaction()?;
-    tx.execute_batch(TABLE_IMAGES)?;
-    let noms = lister_images(images)?;
-    for nom in &noms {
-        let chemin = images.join(nom);
-        let contenu = fs::read(&chemin).map_err(sur(&chemin))?;
-        tx.execute("INSERT INTO images (nom, contenu) VALUES (?1, ?2)", params![nom, contenu])?;
+    let copie = match &base.moteur {
+        Moteur::Sqlite(connexion) => {
+            connexion.execute("VACUUM INTO ?1", [chemin])?;
+            Base { moteur: Moteur::Sqlite(Connection::open(&provisoire)?) }
+        }
+        Moteur::Mysql(_) => Base::ouvrir(&provisoire)?,
     }
-    let pages = tx.query_row("SELECT COUNT(*) FROM pages", [], |l| l.get(0))?;
-    tx.commit()?;
-    copie.close().map_err(|(_, e)| e)?;
+    .moteur;
+    let resultat = copie.transaction(|| {
+        if base.est_en_ligne() {
+            let pages = base.moteur.transaction(|| lire_pages_et_versions(&base.moteur, true))?;
+            let copies = pages.iter().map(|(page, versions)| {
+                let (titre, cle) = titre_et_cle(&page.titre)?;
+                Ok(Copie { titre, cle, page, versions })
+            });
+            inserer_pages(&copie, &copies.collect::<Resultat<Vec<_>>>()?)?;
+        }
+        copie.executer("DROP TABLE IF EXISTS images", vec![])?;
+        copie.executer(TABLE_IMAGES, vec![])?;
+        let noms = base.noms_des_images(images)?;
+        for nom in &noms {
+            let contenu = base.lire_image(images, nom)?;
+            let sql = "INSERT INTO images (nom, contenu) VALUES (?, ?)";
+            copie.executer(sql, valeurs![nom, contenu.as_slice()])?;
+        }
+        let pages = copie.valeur("SELECT COUNT(*) FROM pages", vec![])?;
+        Ok((pages.unwrap_or(0), noms.len() as u32))
+    })?;
+    if let Moteur::Sqlite(connexion) = copie {
+        connexion.close().map_err(|(_, e)| e)?;
+    }
 
     provisoire.persist(destination).map_err(|e| Erreur::Fichier(destination.into(), e.error))?;
-    Ok((pages, noms.len() as u32))
+    Ok(resultat)
 }
 
 /// Une page du fichier et ses anciennes versions, dans l'ordre.
@@ -85,7 +100,7 @@ type PageEtVersions = (Page, Vec<Version>);
 
 /// Un fichier prêt à être importé, déjà vérifié.
 pub struct Import {
-    source: Base,
+    source: Moteur,
     pages: Vec<PageEtVersions>,
     /// Nom du fichier, pour l'affichage.
     pub nom: String,
@@ -96,26 +111,27 @@ pub struct Import {
 
 impl Import {
     /// Lit et vérifie le fichier, sans rien changer au wiki.
-    pub fn preparer(base: &mut Base, fichier: &Path) -> Resultat<Self> {
+    pub fn preparer(base: &Base, fichier: &Path) -> Resultat<Self> {
         // SQLite n'expliquerait pas pourquoi le fichier ne s'ouvre pas.
         File::open(fichier).map_err(sur(fichier))?;
         let source = Connection::open_with_flags(
             fichier,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        source.busy_timeout(Duration::from_secs(5))?;
+        let source = Moteur::Sqlite(source);
         let (pages, images) = lire_source(&source).map_err(|erreur| match erreur {
             Erreur::Sqlite(e) if est_un_defaut_du_fichier(&e) => Erreur::FichierInvalide,
-            Erreur::TitreVide | Erreur::NomTropLong(_) => Erreur::FichierInvalide,
+            Erreur::TitreVide | Erreur::NomTropLong(_) | Erreur::ValeurInattendue => {
+                Erreur::FichierInvalide
+            }
             erreur => erreur,
         })?;
 
-        // Un essai aussitôt annulé donne le résultat exact.
-        let tx = base.connexion.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let ajout = ajouter_pages(&tx, &pages)?;
-        tx.rollback()?;
+        let ajout = prevoir(&lire_pages(&base.moteur)?, &pages)?.0;
 
         let nom = fichier.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        Ok(Self { source: Base { connexion: source }, pages, nom, images, ajout })
+        Ok(Self { source, pages, nom, images, ajout })
     }
 
     pub fn pages(&self) -> usize {
@@ -126,7 +142,7 @@ impl Import {
     /// `sauvegardes`. Renvoie le bilan et le chemin de cette sauvegarde.
     pub fn appliquer(
         &self,
-        base: &mut Base,
+        base: &Base,
         images: &Path,
         sauvegardes: &Path,
         mode: Mode,
@@ -136,45 +152,61 @@ impl Import {
         let sauvegarde = sauvegardes.join(nom);
         exporter(base, images, &sauvegarde)?;
 
+        Ok((self.fusionner(base, images, mode)?, sauvegarde))
+    }
+
+    /// Importe le fichier sans rien sauvegarder.
+    pub fn fusionner(&self, base: &Base, images: &Path, mode: Mode) -> Resultat<Bilan> {
         // Les pages ne sont validées qu'une fois les images en place : en cas
         // d'erreur, elles restent toutes comme avant.
-        let tx = base.connexion.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if mode == Mode::Remplacer {
-            tx.execute_batch(
-                "DELETE FROM page_tags; DELETE FROM pages;
-                 DELETE FROM categories; DELETE FROM tags;",
-            )?;
-        }
-        let mut bilan = ajouter_pages(&tx, &self.pages)?;
-        self.copier_images(images, mode, &mut bilan)?;
-        tx.commit()?;
-        Ok((bilan, sauvegarde))
+        let moteur = &base.moteur;
+        moteur.transaction(|| {
+            let existantes = match mode {
+                Mode::Ajouter => lire_pages(moteur)?,
+                Mode::Remplacer => {
+                    for table in ["page_tags", "pages", "categories", "tags"] {
+                        moteur.executer(&format!("DELETE FROM {table}"), vec![])?;
+                    }
+                    Vec::new()
+                }
+            };
+            let (mut bilan, copies) = prevoir(&existantes, &self.pages)?;
+            inserer_pages(moteur, &copies)?;
+            self.copier_images(base, images, mode, &mut bilan)?;
+            Ok(bilan)
+        })
     }
 
     /// Les images du wiki absentes du fichier sont gardées dans tous les cas.
-    fn copier_images(&self, images: &Path, mode: Mode, bilan: &mut Bilan) -> Resultat<()> {
+    fn copier_images(
+        &self,
+        base: &Base,
+        images: &Path,
+        mode: Mode,
+        bilan: &mut Bilan,
+    ) -> Resultat<()> {
         if self.images == 0 {
             return Ok(());
         }
-        let mut requete =
-            self.source.connexion.prepare("SELECT nom, contenu FROM images ORDER BY nom")?;
-        let mut lignes = requete.query([])?;
-        while let Some(ligne) = lignes.next()? {
-            let nom: String = ligne.get(0)?;
-            let contenu: Vec<u8> = ligne.get(1)?;
-            if !nom_accepte(&nom) {
+        let noms: Vec<String> = self.source.colonne("SELECT nom FROM images ORDER BY nom")?;
+        for nom in noms {
+            if !nom_accepte(&nom) || (base.est_en_ligne() && en_ligne::nom_d_image_trop_long(&nom))
+            {
                 bilan.images_ignorees += 1;
                 continue;
             }
+            let contenu: Vec<u8> = self
+                .source
+                .valeur("SELECT contenu FROM images WHERE nom = ?", valeurs![&nom])?
+                .ok_or(Erreur::FichierInvalide)?;
             for essai in 0.. {
                 let candidat = nom_de_copie(&nom, essai);
-                let chemin = images.join(&candidat);
-                let libre = !chemin.exists();
-                if !libre && fs::read(&chemin).map_err(sur(&chemin))? == contenu {
+                let existante = base.meme_image(images, &candidat, &contenu)?;
+                if existante == Some(true) {
                     break;
                 }
-                if libre || mode == Mode::Remplacer {
-                    ecrire(&chemin, &contenu)?;
+                if existante.is_none() || mode == Mode::Remplacer {
+                    base.ecrire_image(images, &candidat, &contenu)?;
                     if essai > 0 {
                         bilan.images_renommees.push(candidat);
                     }
@@ -186,60 +218,102 @@ impl Import {
     }
 }
 
+/// Images du wiki : dans `dossier`, ou dans la base en ligne, `dossier` n'en
+/// étant alors qu'une copie.
+impl Base {
+    fn noms_des_images(&self, dossier: &Path) -> Resultat<Vec<String>> {
+        if self.est_en_ligne() {
+            en_ligne::noms_des_images(&self.moteur)
+        } else {
+            lister_images(dossier)
+        }
+    }
+
+    fn lire_image(&self, dossier: &Path, nom: &str) -> Resultat<Vec<u8>> {
+        let chemin = dossier.join(nom);
+        if self.est_en_ligne() {
+            let absente = || Erreur::Fichier(chemin, io::ErrorKind::NotFound.into());
+            en_ligne::lire_image(&self.moteur, nom)?.ok_or_else(absente)
+        } else {
+            fs::read(&chemin).map_err(sur(&chemin))
+        }
+    }
+
+    /// `None` si aucune image n'a ce nom, sinon si c'est la même.
+    pub fn meme_image(&self, dossier: &Path, nom: &str, contenu: &[u8]) -> Resultat<Option<bool>> {
+        if self.est_en_ligne() {
+            return en_ligne::meme_image(&self.moteur, nom, contenu);
+        }
+        let chemin = dossier.join(nom);
+        if !chemin.exists() {
+            return Ok(None);
+        }
+        Ok(Some(fs::read(&chemin).map_err(sur(&chemin))? == contenu))
+    }
+
+    /// Remplace l'image de ce nom s'il y en a une.
+    pub fn ecrire_image(&self, dossier: &Path, nom: &str, contenu: &[u8]) -> Resultat<()> {
+        if self.est_en_ligne() {
+            en_ligne::ecrire_image(&self.moteur, nom, contenu)?;
+        }
+        ecrire(&dossier.join(nom), contenu)
+    }
+}
+
 /// Pages du fichier et nombre d'images, après contrôle de son contenu.
-fn lire_source(source: &Connection) -> Resultat<(Vec<PageEtVersions>, u32)> {
-    source.busy_timeout(Duration::from_secs(5))?;
-    let tables: HashSet<String> = source
-        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")?
-        .query_map([], |l| l.get(0))?
-        .collect::<Result<_, _>>()?;
+fn lire_source(source: &Moteur) -> Resultat<(Vec<PageEtVersions>, u32)> {
+    let tables: HashSet<String> =
+        source.colonne("SELECT name FROM sqlite_schema WHERE type = 'table'")?;
     if !["pages", "categories", "tags", "page_tags"].iter().all(|t| tables.contains(*t)) {
         return Err(Erreur::FichierInvalide);
     }
-    match source.pragma_query_value(None, "user_version", |l| l.get(0))? {
+    match source.valeur("PRAGMA user_version", vec![])?.unwrap_or(0) {
         VERSION_SCHEMA if tables.contains("versions") => {}
         // Avant l'historique des pages.
         2 => {}
         // Avant les pages journalières. Le fichier est en lecture seule : cette
         // vue, qui passe avant la table, lui ajoute la colonne manquante.
         1 => source
-            .execute_batch("CREATE TEMP VIEW pages AS SELECT *, NULL AS jour FROM main.pages")?,
+            .executer("CREATE TEMP VIEW pages AS SELECT *, NULL AS jour FROM main.pages", vec![])?,
         version if version > VERSION_SCHEMA => return Err(Erreur::VersionTropRecente),
         _ => return Err(Erreur::FichierInvalide),
     }
-    let etat: String = source.query_row("PRAGMA quick_check(1)", [], |l| l.get(0))?;
-    if etat != "ok" {
+    let etat: Option<String> = source.valeur("PRAGMA quick_check(1)", vec![])?;
+    if etat.as_deref() != Some("ok") {
         return Err(Erreur::FichierInvalide);
     }
 
-    let ids: Vec<i64> = source
-        .prepare("SELECT id FROM pages ORDER BY id")?
-        .query_map([], |l| l.get(0))?
-        .collect::<Result<_, _>>()?;
-    let mut pages = Vec::with_capacity(ids.len());
-    for id in ids {
-        let page = lire_page(source, id)?;
+    let pages = lire_pages_et_versions(source, tables.contains("versions"))?;
+    for (page, versions) in &pages {
         titre_et_cle(&page.titre)?;
         for etiquette in page.categorie.iter().chain(&page.tags) {
             verifier_longueur(&etiquette.nom)?;
         }
-        let versions =
-            if tables.contains("versions") { lire_versions(source, id)? } else { Vec::new() };
-        for Version { saisie, .. } in &versions {
+        for Version { saisie, .. } in versions {
             titre_et_cle(&saisie.titre)?;
             for nom in std::iter::once(&saisie.categorie).chain(&saisie.tags) {
                 verifier_longueur(nom)?;
             }
         }
-        pages.push((page, versions));
     }
     let images = if tables.contains("images") {
         // Échoue si ce n'est pas la table attendue.
-        source.query_row("SELECT COUNT(nom) FROM images WHERE contenu NOTNULL", [], |l| l.get(0))?
+        source.valeur("SELECT COUNT(nom) FROM images WHERE contenu NOTNULL", vec![])?
     } else {
-        0
+        None
     };
-    Ok((pages, images))
+    Ok((pages, images.unwrap_or(0)))
+}
+
+fn lire_pages_et_versions(moteur: &Moteur, historique: bool) -> Resultat<Vec<PageEtVersions>> {
+    let mut versions = if historique { lire_versions(moteur)? } else { HashMap::new() };
+    let pages = lire_pages(moteur)?.into_iter();
+    Ok(pages
+        .map(|page| {
+            let versions = versions.remove(&page.id).unwrap_or_default();
+            (page, versions)
+        })
+        .collect())
 }
 
 /// Vrai si l'erreur vient du contenu du fichier, et non d'un accès refusé, d'un
@@ -259,52 +333,109 @@ fn est_un_defaut_du_fichier(erreur: &rusqlite::Error) -> bool {
     }
 }
 
-/// Ajoute les pages, avec leur historique, sans jamais toucher à celles qui
-/// existent.
-fn ajouter_pages(tx: &Transaction, pages: &[PageEtVersions]) -> Resultat<Bilan> {
+/// Une page à insérer, sous un titre qui peut différer du sien.
+struct Copie<'a> {
+    titre: String,
+    cle: String,
+    page: &'a Page,
+    versions: &'a [Version],
+}
+
+/// Décide quelles pages ajouter, et sous quels titres, sans jamais toucher à
+/// celles qui existent.
+fn prevoir<'a>(
+    existantes: &'a [Page],
+    pages: &'a [PageEtVersions],
+) -> Resultat<(Bilan, Vec<Copie<'a>>)> {
     let mut bilan = Bilan::default();
+    let mut copies = Vec::new();
+    let mut occupees: HashMap<String, &Page> =
+        existantes.iter().map(|page| (texte::cle(&page.titre), page)).collect();
     'pages: for (page, versions) in pages {
         for essai in 0.. {
             let (titre, cle) = titre_et_cle(&titre_de_copie(&page.titre, essai))?;
-            let homonyme = tx
-                .query_row("SELECT id FROM pages WHERE cle = ?1", [&cle], |l| l.get(0))
-                .optional()?;
-            if let Some(homonyme) = homonyme {
-                if meme_contenu(&lire_page(tx, homonyme)?, page) {
+            if let Some(homonyme) = occupees.get(&cle) {
+                if meme_contenu(homonyme, page) {
                     bilan.identiques += 1;
                     continue 'pages;
                 }
                 continue;
             }
-            tx.execute(
-                "INSERT INTO pages (titre, cle, contenu, contenu_cle, jour, cree_le, modifie_le)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    titre,
-                    cle,
-                    page.contenu,
-                    plier(&page.contenu),
-                    page.jour,
-                    page.cree_le.timestamp(),
-                    page.modifie_le.timestamp()
-                ],
-            )?;
-            let id = tx.last_insert_rowid();
-            let categorie = page.categorie.as_ref().map_or("", |c| &c.nom);
-            let tags = page.tags.iter().map(|t| t.nom.as_str());
-            rattacher(tx, id, categorie, tags)?;
-            for version in versions {
-                ajouter_version(tx, id, &version.saisie, version.modifie_le)?;
-            }
             if essai == 0 {
                 bilan.nouvelles += 1;
             } else {
-                bilan.renommees.push(titre);
+                bilan.renommees.push(titre.clone());
             }
+            occupees.insert(cle.clone(), page);
+            copies.push(Copie { titre, cle, page, versions });
             continue 'pages;
         }
     }
-    Ok(bilan)
+    Ok((bilan, copies))
+}
+
+/// Insère les pages, avec leurs étiquettes et leur historique, en peu de
+/// requêtes.
+fn inserer_pages(moteur: &Moteur, copies: &[Copie]) -> Resultat<()> {
+    let pages = || copies.iter().map(|copie| copie.page);
+    let categories = creer_etiquettes(moteur, "categories", pages().flat_map(|p| &p.categorie))?;
+    let tags = creer_etiquettes(moteur, "tags", pages().flat_map(|p| &p.tags))?;
+
+    let lignes = copies.iter().map(|Copie { titre, cle, page, .. }| {
+        let categorie = page.categorie.as_ref().and_then(|c| categories.get(&texte::cle(&c.nom)));
+        valeurs![
+            titre,
+            cle,
+            &page.contenu,
+            plier(&page.contenu),
+            categorie.copied(),
+            page.jour,
+            page.cree_le.timestamp(),
+            page.modifie_le.timestamp()
+        ]
+    });
+    moteur.inserer_lot(
+        "INSERT INTO pages
+             (titre, cle, contenu, contenu_cle, categorie_id, jour, cree_le, modifie_le)",
+        lignes.collect(),
+    )?;
+
+    let ids = ids_par_cle(moteur, "pages")?;
+    let mut liens = Vec::new();
+    let mut anciennes = Vec::new();
+    for Copie { cle, page, versions, .. } in copies {
+        let id = *ids.get(cle).ok_or(Erreur::PageIntrouvable)?;
+        let uniques: BTreeSet<i64> =
+            page.tags.iter().filter_map(|t| tags.get(&texte::cle(&t.nom)).copied()).collect();
+        liens.extend(uniques.into_iter().map(|tag| valeurs![id, tag]));
+        anciennes.extend(versions.iter().map(|v| (id, &v.saisie, v.modifie_le)));
+    }
+    moteur.inserer_lot("INSERT INTO page_tags (page_id, tag_id)", liens)?;
+    ajouter_versions(moteur, anciennes)
+}
+
+/// Crée les catégories ou les tags qui manquent, et renvoie tous les ids.
+fn creer_etiquettes<'a>(
+    moteur: &Moteur,
+    table: &str,
+    etiquettes: impl Iterator<Item = &'a Etiquette>,
+) -> Resultat<HashMap<String, i64>> {
+    let existantes = ids_par_cle(moteur, table)?;
+    let mut vues = HashSet::new();
+    let mut nouvelles = Vec::new();
+    for etiquette in etiquettes {
+        let nom = nettoyer(&etiquette.nom);
+        let cle = plier(&nom);
+        if !cle.is_empty() && !existantes.contains_key(&cle) && vues.insert(cle.clone()) {
+            verifier_longueur(&nom)?;
+            nouvelles.push(valeurs![nom, cle]);
+        }
+    }
+    if nouvelles.is_empty() {
+        return Ok(existantes);
+    }
+    moteur.inserer_lot(&format!("INSERT INTO {table} (nom, cle)"), nouvelles)?;
+    ids_par_cle(moteur, table)
 }
 
 fn meme_contenu(a: &Page, b: &Page) -> bool {
@@ -340,7 +471,7 @@ fn nom_de_copie(nom: &str, essai: usize) -> String {
 /// nom que Windows accepte. Seules les images que les pages savent afficher sont
 /// échangées : un fichier importé ne peut pas déposer autre chose, comme un
 /// programme.
-fn nom_accepte(nom: &str) -> bool {
+pub fn nom_accepte(nom: &str) -> bool {
     let partie_acceptee = |partie: &str| {
         !partie.is_empty()
             && !partie.ends_with(['.', ' '])
@@ -390,7 +521,8 @@ pub fn ecrire(chemin: &Path, contenu: &[u8]) -> Resultat<()> {
 
 fn est_la_base(base: &Base, chemin: &Path) -> bool {
     let reel = |chemin: &Path| fs::canonicalize(chemin).ok();
-    let actuelle = base.connexion.path().and_then(|p| reel(Path::new(p)));
+    let Moteur::Sqlite(connexion) = &base.moteur else { return false };
+    let actuelle = connexion.path().and_then(|p| reel(Path::new(p)));
     actuelle.is_some() && actuelle == reel(chemin)
 }
 
@@ -451,9 +583,9 @@ mod tests {
         }
 
         fn importer(&mut self, fichier: &Path, mode: Mode) -> (Bilan, PathBuf) {
-            let import = Import::preparer(&mut self.base, fichier).unwrap();
+            let import = Import::preparer(&self.base, fichier).unwrap();
             let (images, sauvegardes) = (self.chemin("images"), self.chemin("sauvegardes"));
-            import.appliquer(&mut self.base, &images, &sauvegardes, mode).unwrap()
+            import.appliquer(&self.base, &images, &sauvegardes, mode).unwrap()
         }
 
         /// Titre, contenu, catégorie et tags de chaque page, par ordre de titre.
@@ -475,7 +607,7 @@ mod tests {
         }
 
         fn preparer(&mut self, fichier: &Path) -> Erreur {
-            Import::preparer(&mut self.base, fichier).err().expect("le fichier devrait être refusé")
+            Import::preparer(&self.base, fichier).err().expect("le fichier devrait être refusé")
         }
     }
 
@@ -485,8 +617,11 @@ mod tests {
         let id = a.page("Été", "![](chat.png)", "Voyages", &["mer", "Soleil"]);
         a.page("Vide", "", "", &[]);
         a.base
-            .connexion
-            .execute("UPDATE pages SET cree_le = 1000, modifie_le = 2000 WHERE id = ?1", [id])
+            .moteur
+            .executer(
+                "UPDATE pages SET cree_le = 1000, modifie_le = 2000 WHERE id = ?",
+                valeurs![id],
+            )
             .unwrap();
         a.image("chat.png", "chat");
         a.image("sous dossier/É.JPG", "e");
@@ -532,7 +667,7 @@ mod tests {
             renommees: vec!["ete (importée)".into()],
             ..Default::default()
         };
-        let import = Import::preparer(&mut b.base, &fichier).unwrap();
+        let import = Import::preparer(&b.base, &fichier).unwrap();
         assert_eq!((&import.ajout, import.pages(), import.images), (&attendu, 3, 2));
         // Préparer n'a rien changé.
         assert_eq!(b.base.compter().unwrap().total, 2);
@@ -727,9 +862,9 @@ mod tests {
         // Un dossier occupe la place de l'image.
         fs::create_dir(b.chemin("images/chat.png")).unwrap();
 
-        let import = Import::preparer(&mut b.base, &fichier).unwrap();
+        let import = Import::preparer(&b.base, &fichier).unwrap();
         let (images, sauvegardes) = (b.chemin("images"), b.chemin("sauvegardes"));
-        let resultat = import.appliquer(&mut b.base, &images, &sauvegardes, Mode::Remplacer);
+        let resultat = import.appliquer(&b.base, &images, &sauvegardes, Mode::Remplacer);
         assert!(matches!(resultat, Err(Erreur::Fichier(..))));
         assert_eq!(b.pages(), ["Une|la mienne||"]);
     }
