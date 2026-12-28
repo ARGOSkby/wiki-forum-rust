@@ -5,6 +5,7 @@
 
 use std::{
     collections::{BTreeSet, HashSet},
+    ops::Range,
     path::{Component, Path, PathBuf},
 };
 
@@ -97,16 +98,39 @@ pub fn texte_brut(source: &str) -> String {
     nettoyer(&texte)
 }
 
+/// Position et clé du titre de chaque lien `[[Titre]]` ou `[[Titre|texte]]`.
+fn liens_de_pages(source: &str) -> impl Iterator<Item = (Range<usize>, String)> {
+    evenements(source).into_offset_iter().filter_map(|(evenement, place)| match evenement {
+        Event::Start(Tag::Link { link_type: LinkType::WikiLink { .. }, dest_url, .. }) => {
+            let debut = place.start + source[place].find(&*dest_url)?;
+            Some((debut..debut + dest_url.len(), cle(&dest_url)))
+        }
+        _ => None,
+    })
+}
+
 /// Clés des titres vers lesquels le texte contient un lien `[[Titre]]`.
 pub fn pages_liees(source: &str) -> HashSet<String> {
-    evenements(source)
-        .filter_map(|evenement| match evenement {
-            Event::Start(Tag::Link { link_type: LinkType::WikiLink { .. }, dest_url, .. }) => {
-                Some(cle(&dest_url))
-            }
-            _ => None,
-        })
-        .collect()
+    liens_de_pages(source).map(|(_, cle)| cle).collect()
+}
+
+/// Fait suivre vers `titre` les liens qui mènent à la page de clé `ancienne`.
+/// `None` s'il n'y en a pas, ou si ce titre ne peut pas s'écrire dans un lien,
+/// par exemple parce qu'il contient « | ».
+pub fn renommer_liens(source: &str, ancienne: &str, titre: &str) -> Option<String> {
+    let (places, mut cles): (Vec<_>, Vec<_>) = liens_de_pages(source).unzip();
+    let nouvelle = cle(titre);
+    // Sinon, son « ] » final se confondrait avec la fin du lien.
+    let espace = if titre.ends_with(']') { " " } else { "" };
+    let mut texte = source.to_owned();
+    // Depuis la fin, pour ne pas décaler les liens qui restent à corriger.
+    for (place, cle) in places.into_iter().zip(&mut cles).rev() {
+        if cle == ancienne {
+            texte.replace_range(place, &format!("{titre}{espace}"));
+            cle.clone_from(&nouvelle);
+        }
+    }
+    (texte != source && liens_de_pages(&texte).map(|(_, cle)| cle).eq(cles)).then_some(texte)
 }
 
 /// Noms des images du wiki que le texte affiche, sans doublon.
@@ -763,6 +787,29 @@ mod tests {
         let source = "- [[Été]]\n- **[[ETE|x]]**\n\n|a|\n|-|\n|[[Cœur]]|\n\n\
                       `[[code]]` \\[[non]] [[]] [web](http://x.fr)\n\n```\n[[bloc]]\n```";
         assert_eq!(pages_liees(source), HashSet::from(["ete".into(), "coeur".into()]));
+    }
+
+    #[test]
+    fn liens_renommes() {
+        let renommer = |source: &str, titre: &str| renommer_liens(source, "ete", titre);
+        assert_eq!(
+            renommer(
+                "é [[Été]], [[ ETE |l'[été]]] **[[ete|]]** [[Été 2]] Été\n\n|a|\n|-|\n|[[Été]]|\n\n\
+                 `[[Été]]` \\[[Été]] [Été](Été)\n\n```\n[[Été]]\n```\n- [[Été]]",
+                "L'hiver 🦀"
+            )
+            .unwrap(),
+            "é [[L'hiver 🦀]], [[L'hiver 🦀|l'[été]]] **[[L'hiver 🦀|]]** [[Été 2]] Été\n\n|a|\n|-|\n\
+             |[[L'hiver 🦀]]|\n\n`[[Été]]` \\[[Été]] [Été](Été)\n\n```\n[[Été]]\n```\n- [[L'hiver 🦀]]"
+        );
+        assert_eq!(renommer("[[Autre]] Été", "Hiver"), None);
+        // Un titre qui finit par « ] » demande une espace.
+        assert_eq!(renommer("[[Été]]", "Projet [v2]").unwrap(), "[[Projet [v2] ]]");
+        assert_eq!(renommer("[[Été|x]]", "Projet [v2]").unwrap(), "[[Projet [v2] |x]]");
+        // Mieux vaut garder l'ancien lien que d'en écrire un qui mène ailleurs.
+        for titre in ["Hiver | neige", "a]] b", "a [[b", "`"] {
+            assert_eq!(renommer("[[Été]] `x`", titre), None, "{titre}");
+        }
     }
 
     #[test]

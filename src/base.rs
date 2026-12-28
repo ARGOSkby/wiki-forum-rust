@@ -348,7 +348,8 @@ impl Base {
     }
 
     /// Crée la page si `id` vaut `None`, la modifie sinon. Renvoie son id.
-    /// L'ancien état d'une page modifiée rejoint son historique.
+    /// L'ancien état d'une page modifiée rejoint son historique. Si elle change
+    /// de titre, les liens qui y mènent suivent, dans toutes les pages.
     pub fn enregistrer(&mut self, id: Option<i64>, saisie: &Saisie) -> Resultat<i64> {
         let (titre, cle) = titre_et_cle(&saisie.titre)?;
         let moteur = &self.moteur;
@@ -362,9 +363,18 @@ impl Base {
             }
 
             let maintenant = Utc::now().timestamp();
-            let contenu = saisie.contenu.as_str();
-            let contenu_cle = plier(contenu);
             let ancienne = id.map(|id| lire_page(moteur, id)).transpose()?;
+            let mut contenu = saisie.contenu.clone();
+            if let Some(ancienne) = &ancienne {
+                let ancienne_cle = plier(&ancienne.titre);
+                if ancienne_cle != cle {
+                    renommer_liens(moteur, ancienne.id, &ancienne_cle, &titre)?;
+                    // La page peut contenir un lien vers elle-même.
+                    contenu = markdown::renommer_liens(&contenu, &ancienne_cle, &titre)
+                        .unwrap_or(contenu);
+                }
+            }
+            let contenu_cle = plier(&contenu);
             let id = match id {
                 None => moteur.inserer(
                     "INSERT INTO pages
@@ -711,6 +721,30 @@ fn ajouter_versions<'a>(
         "INSERT INTO versions (page_id, titre, contenu, categorie, tags, jour, modifie_le)",
         lignes.collect(),
     )
+}
+
+/// Corrige les liens vers la page `renommee` dans toutes les autres. Leur ancien
+/// contenu rejoint l'historique, mais elles gardent leur date : sinon, elles
+/// passeraient devant les pages que l'utilisateur vient vraiment de modifier.
+fn renommer_liens(moteur: &Moteur, renommee: i64, ancienne_cle: &str, titre: &str) -> Resultat<()> {
+    let lignes = moteur.lignes(
+        "SELECT id, contenu FROM pages WHERE id <> ? AND instr(contenu, '[[') > 0",
+        valeurs![renommee],
+    )?;
+    for mut ligne in lignes {
+        let contenu: String = ligne.lire(1)?;
+        let Some(corrige) = markdown::renommer_liens(&contenu, ancienne_cle, titre) else {
+            continue;
+        };
+        let page = lire_page(moteur, ligne.lire(0)?)?;
+        ajouter_versions(moteur, [(page.id, &page.saisie(), page.modifie_le)])?;
+        let contenu_cle = plier(&corrige);
+        moteur.executer(
+            "UPDATE pages SET contenu = ?, contenu_cle = ? WHERE id = ?",
+            valeurs![corrige, contenu_cle, page.id],
+        )?;
+    }
+    Ok(())
 }
 
 /// Tags écrits à la suite, séparés par des virgules.
@@ -1071,6 +1105,43 @@ mod tests {
         assert_eq!(b.page_titree("Absente").unwrap(), None);
         assert_eq!(b.cles().unwrap().len(), 6);
         assert!(b.cles().unwrap().contains("ete"));
+    }
+
+    #[test]
+    fn les_liens_suivent_une_page_renommee() {
+        let mut b = base();
+        let ete = b.enregistrer(None, &saisie("Été", "", "", &[])).unwrap();
+        let source = saisie("Source", "[[ete]] [[Été|la suite]] [[Autre]]", "Cat", &["t"]);
+        let source = b.enregistrer(None, &source).unwrap();
+        let autre = b.enregistrer(None, &saisie("Autre", "Été, [[Source]]", "", &[])).unwrap();
+        b.moteur.executer("UPDATE pages SET modifie_le = 1000", vec![]).unwrap();
+        let avant = b.lire(source).unwrap();
+
+        // Ni la casse ni les accents ne comptent dans un lien.
+        b.enregistrer(Some(ete), &saisie("ETE", "", "", &[])).unwrap();
+        assert!(b.versions(source).unwrap().is_empty());
+        // Un titre refusé ne change rien.
+        assert!(b.enregistrer(Some(ete), &saisie("Autre", "", "", &[])).is_err());
+        assert_eq!(b.lire(source).unwrap().contenu, avant.contenu);
+
+        b.enregistrer(Some(ete), &saisie("Hiver", "[[Été]] [[Source]]", "", &[])).unwrap();
+        let apres = b.lire(source).unwrap();
+        assert_eq!(apres.contenu, "[[Hiver]] [[Hiver|la suite]] [[Autre]]");
+        assert_eq!(apres.modifie_le, avant.modifie_le);
+        assert_eq!((apres.categorie, apres.tags), (avant.categorie.clone(), avant.tags.clone()));
+        assert!(chercher(&b, "hiver").contains(&"Source".to_owned()));
+        let hiver = b.lire(ete).unwrap();
+        assert_eq!(hiver.contenu, "[[Hiver]] [[Source]]");
+        assert_eq!(b.renvois(&hiver).unwrap(), [(source, "Source".into())]);
+        let versions = b.versions(source).unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].saisie, avant.saisie());
+        assert!(b.versions(autre).unwrap().is_empty());
+
+        // Restaurer l'ancien titre ramène aussi les liens.
+        let version = b.versions(ete).unwrap().remove(0);
+        b.restaurer(ete, &version).unwrap();
+        assert_eq!(b.lire(source).unwrap().contenu, "[[ETE]] [[ETE|la suite]] [[Autre]]");
     }
 
     #[test]
