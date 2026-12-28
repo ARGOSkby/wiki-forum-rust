@@ -196,6 +196,19 @@ L'ancien exécutable devient un fichier `.ancien`, supprimé au redémarrage. Il
 pouvoir écrire dans le dossier de l'application. Ce bouton existe depuis la version
 0.10 : pour y passer, remplacer l'exécutable à la main une dernière fois.
 
+### Revenir à une version précédente
+
+En cas de souci avec une nouvelle version, « Paramètres », puis « Revenir à une
+version précédente… » propose jusqu'à cinq versions plus anciennes. Celle qui est
+choisie s'installe de la même façon qu'une mise à jour, et les pages ne changent
+pas. « Rechercher une mise à jour » ramène ensuite à la dernière version.
+
+Seules sont proposées les versions qui savent ouvrir le wiki actuel et qui ont le
+bouton de mise à jour, donc à partir de la 0.10. Si l'application ne s'ouvre plus du
+tout, télécharger le `.zip` d'une version précédente dans les
+[releases](https://github.com/ARGOSkby/wiki-forum-rust/releases) et remplacer
+l'exécutable à la main.
+
 La recherche se fait sans compte : elle ne marche que si le dépôt GitHub est public.
 
 ## Compilation
@@ -251,4 +264,6 @@ mise à jour a besoin du nom `wiki-forum-v<version>.zip` et du fichier
 | `src/texte.rs` | Comparaison sans casse ni accents |
 
 Le schéma existe en deux versions, pour SQLite dans `src/base.rs` et pour MySQL
-dans `src/base/en_ligne.rs` : elles se modifient ensemble.
+dans `src/base/en_ligne.rs` : elles se modifient ensemble. Une nouvelle étape
+demande aussi d'indiquer, dans `OUVERT_DEPUIS`, la version de l'application qui
+l'apporte : on ne peut plus revenir aux versions d'avant, qui n'ouvriraient pas le wiki.

@@ -58,7 +58,7 @@ jobs:
           1. Téléchargez le fichier `.zip` ci-dessous.
           2. Extrayez `wiki-forum.exe` dans un dossier où vous pouvez écrire (Documents, clé USB…), puis lancez-le.
 
-          Depuis la version 0.10, l'application se met à jour toute seule : « Paramètres », puis « Rechercher une mise à jour ». Avant, remplacez l'exécutable à la main. Vos pages ne changent pas.
+          Depuis la version 0.10, l'application se met à jour toute seule : « Paramètres », puis « Rechercher une mise à jour ». Depuis la 0.11, « Revenir à une version précédente… » permet aussi de revenir en arrière. Avant la 0.10, remplacez l'exécutable à la main. Vos pages ne changent pas.
           FIN
           # Échoue si cette version existe déjà, sans rien remplacer.
           gh release create "v$version" "wiki-forum-v$version.zip" \

@@ -31,7 +31,7 @@ use crate::{
     emplacement::{self, Emplacement, Remplissage},
     images,
     markdown::{self, Document},
-    mise_a_jour::{self, MiseAJour, Numero},
+    mise_a_jour::{self, Numero, VersionPubliee},
     outils::{self, Outil},
     texte::{nettoyer, plier},
 };
@@ -39,6 +39,7 @@ use crate::{
 const LARGEUR_LECTURE: f32 = 840.0;
 const LARGEUR_ETIQUETTE: f32 = 104.0;
 const CONTENU: &str = "contenu";
+const REVENIR: &str = "Revenir à une version précédente…";
 /// Une opération plus courte se fait sans afficher de message d'attente.
 const ATTENTE_DISCRETE: Duration = Duration::from_millis(150);
 /// Pour une opération qui laisse l'interface utilisable, comme une recherche :
@@ -278,7 +279,7 @@ enum Action {
     /// Choisir un autre dossier pour la base de ce PC.
     ChoisirDossier,
     /// Remplacer l'application par cette version, puis la relancer.
-    Installer(MiseAJour),
+    Installer(VersionPubliee),
     Quitter,
 }
 
@@ -364,7 +365,13 @@ enum Dialogue {
     },
     Importer(Box<Import>),
     /// Proposer d'installer une nouvelle version.
-    MettreAJour(MiseAJour),
+    MettreAJour(VersionPubliee),
+    /// Choisir une version précédente à installer.
+    Revenir {
+        versions: Vec<VersionPubliee>,
+        /// Position dans `versions`.
+        choisie: usize,
+    },
     /// Compte rendu d'une opération réussie.
     Information {
         titre: &'static str,
@@ -1019,7 +1026,7 @@ impl Application {
             Action::UtiliserBaseLocale => self.utiliser_base_locale(),
             Action::UtiliserBaseEnLigne => self.utiliser_base_en_ligne(),
             Action::ChoisirDossier => self.choisir_dossier(fenetre),
-            Action::Installer(mise_a_jour) => self.installer(mise_a_jour),
+            Action::Installer(version) => self.installer(version),
             Action::Quitter => self.quitter(),
         }
     }
@@ -1049,14 +1056,35 @@ impl Application {
         });
     }
 
-    fn installer(&mut self, mise_a_jour: MiseAJour) {
+    fn chercher_versions_precedentes(&mut self) {
+        self.lancer("Recherche des versions précédentes…", || {
+            let resultat = mise_a_jour::precedentes();
+            move |application: &mut Self| {
+                let versions = application.retenir_erreur(resultat);
+                application.dialogue = versions.map(|versions| {
+                    if versions.is_empty() {
+                        Dialogue::Information {
+                            titre: "Aucune version précédente",
+                            lignes: vec![
+                                "Aucune version plus ancienne ne sait ouvrir votre wiki actuel."
+                                    .to_owned(),
+                            ],
+                        }
+                    } else {
+                        Dialogue::Revenir { versions, choisie: 0 }
+                    }
+                });
+            }
+        });
+    }
+
+    fn installer(&mut self, version: VersionPubliee) {
         // Sinon, il cacherait une erreur.
         self.dialogue = None;
         let executable = self.executable.clone();
-        self.lancer(format!("Installation de la version {}…", mise_a_jour.version), move || {
-            let resultat = mise_a_jour
-                .installer(&executable)
-                .and_then(|()| mise_a_jour::relancer(&executable));
+        self.lancer(format!("Installation de la version {}…", version.version), move || {
+            let resultat =
+                version.installer(&executable).and_then(|()| mise_a_jour::relancer(&executable));
             move |application: &mut Self| {
                 if application.retenir_erreur(resultat).is_some() {
                     application.quitter();
@@ -1476,6 +1504,7 @@ impl Application {
             {
                 self.utiliser_base_locale();
             }
+            self.proposer_de_revenir(ui);
         });
     }
 
@@ -1499,7 +1528,17 @@ impl Application {
                 self.vue = Vue::Deconnectee;
                 self.reconnecter();
             }
+            self.proposer_de_revenir(ui);
         });
+    }
+
+    /// Sans base, les paramètres sont inaccessibles, alors qu'une nouvelle version
+    /// est peut-être la cause du souci.
+    fn proposer_de_revenir(&mut self, ui: &mut Ui) {
+        if ui.button(REVENIR).clicked() {
+            self.erreur = None;
+            self.chercher_versions_precedentes();
+        }
     }
 
     /// Bouton pour ouvrir ou créer la page d'un autre jour.
@@ -1911,6 +1950,7 @@ impl Application {
             Demander(Action),
             ReglerCouleurs,
             ChercherMiseAJour,
+            ChercherVersionsPrecedentes,
             Executer(Action),
             EnregistrerPuis(Action),
             /// Enregistrer malgré une modification faite ailleurs.
@@ -2036,6 +2076,15 @@ impl Application {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("Personnaliser…").clicked() {
                                 choix = Some(Choix::ReglerCouleurs);
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("En cas de souci");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button(REVENIR).clicked() {
+                                choix = Some(Choix::ChercherVersionsPrecedentes);
                             }
                         });
                     });
@@ -2265,6 +2314,40 @@ impl Application {
                         }
                     });
                 }
+                Dialogue::Revenir { versions, choisie } => {
+                    let titre = "Revenir à une version précédente";
+                    ui.label(RichText::new(titre).family(gras()).size(18.0));
+                    ui.label(format!(
+                        "Vous avez la version {}. L'application va télécharger la version choisie, \
+                         puis redémarrer. Vos pages et vos réglages ne changent pas.",
+                        Numero::actuel()
+                    ));
+                    ui.add_space(8.0);
+                    for (n, version) in versions.iter().enumerate() {
+                        let mut texte = format!("Version {}", version.version);
+                        if let Some(date) = version.publiee_le {
+                            texte += &format!(", publiée le {}", date_locale(date));
+                        }
+                        ui.radio_value(choisie, n, texte);
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "« Rechercher une mise à jour » ramène ensuite à la dernière version.",
+                        )
+                        .weak(),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(bouton_principal(ui, "Revenir à cette version")).clicked() {
+                            let version = versions[*choisie].clone();
+                            choix = Some(Choix::Demander(Action::Installer(version)));
+                        }
+                        if ui.button("Annuler").clicked() {
+                            choix = Some(Choix::Rester);
+                        }
+                    });
+                }
                 Dialogue::Information { titre, lignes } => {
                     ui.label(RichText::new(*titre).family(gras()).size(18.0));
                     for ligne in lignes {
@@ -2302,6 +2385,10 @@ impl Application {
             Choix::ChercherMiseAJour => {
                 self.erreur = None;
                 self.chercher_mise_a_jour();
+            }
+            Choix::ChercherVersionsPrecedentes => {
+                self.erreur = None;
+                self.chercher_versions_precedentes();
             }
             Choix::Executer(action) => self.executer(action, ctx, fenetre),
             Choix::EnregistrerPuis(action) => self.enregistrer(false, Some(action)),

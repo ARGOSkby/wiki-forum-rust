@@ -22,6 +22,7 @@ use rusqlite::Connection;
 
 use crate::{
     markdown,
+    mise_a_jour::Numero,
     texte::{self, extrait, nettoyer, plier},
 };
 
@@ -81,6 +82,15 @@ CREATE INDEX versions_page ON versions(page_id);
 ",
 ];
 const VERSION_SCHEMA: i64 = MIGRATIONS.len() as i64;
+/// Première version de l'application qui sait ouvrir chaque schéma.
+const OUVERT_DEPUIS: [Numero; MIGRATIONS.len()] =
+    [Numero([0, 1, 0]), Numero([0, 5, 0]), Numero([0, 6, 0])];
+
+/// La plus ancienne version de l'application qui ouvre encore le wiki, qu'il
+/// soit sur ce PC ou en ligne.
+pub fn premiere_version_compatible() -> Numero {
+    OUVERT_DEPUIS[MIGRATIONS.len() - 1].max(en_ligne::premiere_version_compatible())
+}
 
 pub const LONGUEUR_MAX_NOM: usize = 200;
 pub const LIMITE_RESULTATS: usize = 200;

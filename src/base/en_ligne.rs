@@ -14,6 +14,7 @@ use super::{
     echange::{ecrire, nom_accepte},
     moteur::{Moteur, valeurs},
 };
+use crate::mise_a_jour::Numero;
 
 pub const PORT: u16 = 3306;
 const LONGUEUR_MAX_NOM_IMAGE: usize = 255;
@@ -73,6 +74,12 @@ const MIGRATIONS: [&[&str]; 1] = [&[
      )",
 ]];
 const VERSION_SCHEMA: i64 = MIGRATIONS.len() as i64;
+/// Première version de l'application qui sait ouvrir chaque schéma.
+const OUVERT_DEPUIS: [Numero; MIGRATIONS.len()] = [Numero([0, 7, 0])];
+
+pub fn premiere_version_compatible() -> Numero {
+    OUVERT_DEPUIS[MIGRATIONS.len() - 1]
+}
 
 /// `utf8mb4_bin` compare comme SQLite : les colonnes `cle` et `contenu_cle`
 /// s'occupent déjà de la casse et des accents.
