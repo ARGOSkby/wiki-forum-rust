@@ -83,10 +83,13 @@ pub fn exporter(base: &Base, images: &Path, destination: &Path) -> Resultat<(u32
     Ok((pages, noms.len() as u32))
 }
 
+/// Une page du fichier et ses anciennes versions, dans l'ordre.
+type PageEtVersions = (Page, Vec<Version>);
+
 /// Un fichier prêt à être importé, déjà vérifié.
 pub struct Import {
     source: Base,
-    pages: Vec<Page>,
+    pages: Vec<PageEtVersions>,
     /// Nom du fichier, pour l'affichage.
     pub nom: String,
     pub images: u32,
@@ -187,7 +190,7 @@ impl Import {
 }
 
 /// Pages du fichier et nombre d'images, après contrôle de son contenu.
-fn lire_source(source: &Connection) -> Resultat<(Vec<Page>, u32)> {
+fn lire_source(source: &Connection) -> Resultat<(Vec<PageEtVersions>, u32)> {
     source.busy_timeout(Duration::from_secs(5))?;
     let tables: HashSet<String> = source
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")?
@@ -197,7 +200,9 @@ fn lire_source(source: &Connection) -> Resultat<(Vec<Page>, u32)> {
         return Err(Erreur::FichierInvalide);
     }
     match source.pragma_query_value(None, "user_version", |l| l.get(0))? {
-        VERSION_SCHEMA => {}
+        VERSION_SCHEMA if tables.contains("versions") => {}
+        // Avant l'historique des pages.
+        2 => {}
         // Avant les pages journalières. Le fichier est en lecture seule : cette
         // vue, qui passe avant la table, lui ajoute la colonne manquante.
         1 => source
@@ -221,7 +226,15 @@ fn lire_source(source: &Connection) -> Resultat<(Vec<Page>, u32)> {
         for etiquette in page.categorie.iter().chain(&page.tags) {
             verifier_longueur(&etiquette.nom)?;
         }
-        pages.push(page);
+        let versions =
+            if tables.contains("versions") { lire_versions(source, id)? } else { Vec::new() };
+        for Version { saisie, .. } in &versions {
+            titre_et_cle(&saisie.titre)?;
+            for nom in std::iter::once(&saisie.categorie).chain(&saisie.tags) {
+                verifier_longueur(nom)?;
+            }
+        }
+        pages.push((page, versions));
     }
     let images = if tables.contains("images") {
         // Échoue si ce n'est pas la table attendue.
@@ -249,10 +262,11 @@ fn est_un_defaut_du_fichier(erreur: &rusqlite::Error) -> bool {
     }
 }
 
-/// Ajoute les pages sans jamais toucher à celles qui existent.
-fn ajouter_pages(tx: &Transaction, pages: &[Page]) -> Resultat<Bilan> {
+/// Ajoute les pages, avec leur historique, sans jamais toucher à celles qui
+/// existent.
+fn ajouter_pages(tx: &Transaction, pages: &[PageEtVersions]) -> Resultat<Bilan> {
     let mut bilan = Bilan::default();
-    'pages: for page in pages {
+    'pages: for (page, versions) in pages {
         for essai in 0.. {
             let (titre, cle) = titre_et_cle(&titre_de_copie(&page.titre, essai))?;
             let homonyme = tx
@@ -278,9 +292,13 @@ fn ajouter_pages(tx: &Transaction, pages: &[Page]) -> Resultat<Bilan> {
                     page.modifie_le.timestamp()
                 ],
             )?;
+            let id = tx.last_insert_rowid();
             let categorie = page.categorie.as_ref().map_or("", |c| &c.nom);
             let tags = page.tags.iter().map(|t| t.nom.as_str());
-            rattacher(tx, tx.last_insert_rowid(), categorie, tags)?;
+            rattacher(tx, id, categorie, tags)?;
+            for version in versions {
+                ajouter_version(tx, id, &version.saisie, version.modifie_le)?;
+            }
             if essai == 0 {
                 bilan.nouvelles += 1;
             } else {
@@ -613,6 +631,47 @@ mod tests {
     }
 
     #[test]
+    fn l_historique_suit_les_pages() {
+        let mut a = Wiki::nouveau();
+        a.page("Autre", "", "", &[]);
+        let id = a.page("Une", "un", "Cat", &["x", "y"]);
+        for contenu in ["deux", "trois"] {
+            let saisie =
+                Saisie { titre: "Une".into(), contenu: contenu.into(), ..Default::default() };
+            a.base.enregistrer(Some(id), &saisie).unwrap();
+        }
+        let fichier = a.exporter();
+        let sans_id = |versions: Vec<Version>| {
+            versions.into_iter().map(|v| (v.saisie, v.modifie_le)).collect::<Vec<_>>()
+        };
+        let attendu = sans_id(a.base.versions(id).unwrap());
+        assert_eq!(attendu.len(), 2);
+
+        for mode in [Mode::Ajouter, Mode::Remplacer] {
+            let mut b = Wiki::nouveau();
+            b.page("À moi", "", "", &[]);
+            b.importer(&fichier, mode);
+            let filtre = Filtre { texte: "trois".into(), ..Default::default() };
+            let page = b.base.rechercher(&filtre).unwrap()[0].id;
+            assert_eq!(sans_id(b.base.versions(page).unwrap()), attendu);
+        }
+    }
+
+    #[test]
+    fn un_export_de_la_version_0_5_s_importe() {
+        let mut a = Wiki::nouveau();
+        a.page("Une", "texte", "Cat", &["x"]);
+        let fichier = a.exporter();
+        Connection::open(&fichier)
+            .unwrap()
+            .execute_batch("DROP TABLE versions; PRAGMA user_version = 2")
+            .unwrap();
+        let mut b = Wiki::nouveau();
+        b.importer(&fichier, Mode::Ajouter);
+        assert_eq!(b.pages(), ["Une|texte|Cat|x"]);
+    }
+
+    #[test]
     fn mauvais_fichiers_refuses() {
         let mut a = Wiki::nouveau();
         for i in 0..200 {
@@ -642,6 +701,9 @@ mod tests {
             "ALTER TABLE pages DROP COLUMN contenu",
             "UPDATE pages SET titre = ' ' WHERE id = 1",
             "UPDATE pages SET jour = 'hier' WHERE id = 1",
+            "DROP TABLE versions",
+            "INSERT INTO versions (page_id, titre, contenu, categorie, tags, modifie_le)
+             VALUES (1, ' ', '', '', '', 0)",
             "PRAGMA user_version = 0",
             "DROP TABLE images; CREATE TABLE images (x)",
         ] {

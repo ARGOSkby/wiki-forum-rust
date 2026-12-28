@@ -49,6 +49,18 @@ calendrier pour retrouver la note d'un autre jour ou la créer ; les jours qui o
 déjà une note y sont en gras. Pour corriger la date d'une note, cliquer sur
 « Modifier », puis sur sa date.
 
+## Historique d'une page
+
+À chaque modification enregistrée, la version précédente de la page est gardée :
+titre, contenu, catégorie, tags et date. Le bouton « Historique », sur une page,
+affiche ces anciennes versions. « Restaurer cette version » remet la page dans
+cet état ; la version remplacée rejoint l'historique, on peut donc revenir en
+arrière.
+
+Aucune version n'est supprimée automatiquement. L'historique disparaît quand on
+supprime la page, et suit les pages dans les exports et les imports. Il ne garde
+pas les images, seulement le texte.
+
 ## Exporter et importer
 
 Le bouton « Paramètres », en haut à droite, ouvre une fenêtre avec un menu
@@ -67,8 +79,8 @@ Pour revenir en arrière, importez cette sauvegarde avec « Tout remplacer ». C
 sauvegardes ne sont jamais supprimées automatiquement.
 
 Une version récente de l'application ouvre et importe les bases des versions
-précédentes, mais pas l'inverse : la version 0.5 ajoute à la base la date des
-notes journalières, et les versions 0.1 à 0.4 ne l'ouvrent plus ensuite.
+précédentes, mais pas l'inverse : la version 0.6 ajoute à la base l'historique
+des pages, et les versions 0.1 à 0.5 ne l'ouvrent plus ensuite.
 
 Le fichier exporté est une base SQLite, lisible avec d'autres outils. Un
 `wiki.db` copié à la main s'importe aussi, mais sans ses images.
