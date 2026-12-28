@@ -11,8 +11,7 @@ Placez-le dans un dossier où vous pouvez écrire (Documents, clé USB…) et
 lancez-le. Il crée à côté de lui un dossier `donnees` :
 
 - `donnees/wiki.db` contient toutes les pages ;
-- `donnees/images` accueille les images à afficher dans les pages, avec par
-  exemple `![Mon chat](chat.png)` ;
+- `donnees/images` contient les images affichées dans les pages ;
 - `donnees/sauvegardes` reçoit une copie du wiki avant chaque import.
 
 | Raccourci | Action |
@@ -36,6 +35,13 @@ seconde fois retire la mise en forme, et Ctrl+Z annule.
 
 Quand on sélectionne du texte à la souris, une petite barre avec les boutons les
 plus utiles s'affiche aussi sous le curseur.
+
+Le bouton « Insérer une image », à droite de la barre, ouvre une fenêtre pour
+choisir une ou plusieurs images PNG, JPEG, GIF ou WebP, de 8192 pixels de côté au
+maximum. Elles sont copiées dans `donnees/images`, puis affichées après la ligne
+du curseur : l'original peut ensuite être déplacé ou supprimé. Dans le texte, une
+image s'écrit `![Mon chat](chat.png)`. La retirer d'une page ne supprime pas sa
+copie de `donnees/images`.
 
 ## Notes journalières
 
@@ -103,6 +109,7 @@ crée la release avec un `.zip` qui contient seulement cet exécutable.
 | `src/application.rs` | Interface |
 | `src/calendrier.rs` | Dates en français et choix d'un jour |
 | `src/outils.rs` | Barres d'outils Markdown de l'éditeur |
+| `src/images.rs` | Copie des images choisies dans l'éditeur |
 | `src/apparence.rs` | Polices et couleurs |
 | `src/texte.rs` | Comparaison sans casse ni accents |
 
