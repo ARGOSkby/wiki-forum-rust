@@ -14,6 +14,9 @@ lancez-le. Il crée à côté de lui un dossier `donnees` :
 - `donnees/images` contient les images affichées dans les pages ;
 - `donnees/sauvegardes` reçoit une copie du wiki avant chaque import.
 
+Le wiki peut aussi se trouver dans une base MySQL sur un serveur : voir « Base en
+ligne ». Sans ce choix, l'application ne se connecte à rien.
+
 | Raccourci | Action |
 |---|---|
 | Ctrl+N | Nouvelle page |
@@ -103,6 +106,40 @@ des pages, et les versions 0.1 à 0.5 ne l'ouvrent plus ensuite.
 Le fichier exporté est une base SQLite, lisible avec d'autres outils. Un
 `wiki.db` copié à la main s'importe aussi, mais sans ses images.
 
+## Base en ligne
+
+Dans « Paramètres », « Emplacement du wiki » permet d'utiliser une base MySQL ou
+MariaDB sur un serveur à la place de celle du PC. Il faut une base vide, déjà
+créée et réservée au wiki, et un utilisateur qui a tous les droits dessus :
+
+```sql
+CREATE DATABASE wiki;
+CREATE USER 'argos'@'%' IDENTIFIED BY 'mot de passe à choisir';
+GRANT ALL ON wiki.* TO 'argos'@'%';
+```
+
+L'application y crée ses tables à la première connexion. Si la base est vide et
+que le PC contient des pages, elle propose de les y copier, avec leur historique
+et leurs images. Les pages du PC ne sont jamais modifiées : ce sont deux wikis
+séparés, sans synchronisation. Revenir à « Ce PC » les affiche à nouveau.
+L'export et l'import portent sur le wiki affiché.
+
+- **Hors connexion.** Si le serveur ne répond pas, l'application le dit et
+  propose de réessayer ou d'utiliser la base du PC. Elle ne change jamais de base
+  toute seule. Si la connexion se coupe pendant l'édition, la page reste ouverte
+  avec son texte.
+- **Plusieurs PC.** Ils peuvent utiliser la même base en même temps. Si deux PC
+  modifient la même page, la dernière version enregistrée s'affiche, et l'autre
+  se trouve dans l'historique.
+- **Images.** Elles sont enregistrées dans la base en ligne. Chaque PC en garde
+  une copie dans `donnees/images-en-ligne`, téléchargée à l'affichage. La taille
+  maximale d'une image dépend du réglage `max_allowed_packet` du serveur.
+- **Chiffrement.** La connexion est chiffrée et le certificat du serveur est
+  vérifié. Beaucoup de serveurs MySQL ont un certificat qu'ils ont créé
+  eux-mêmes : choisir alors « Chiffrée, certificat non vérifié ».
+- **Mot de passe.** Les réglages sont dans `donnees/connexion.json`. Le mot de
+  passe y est chiffré par Windows : il est à saisir à nouveau sur un autre PC.
+
 ## Compilation
 
 Avec [Rust](https://rustup.rs) 1.95 ou plus récent :
@@ -113,6 +150,16 @@ cargo build --release
 ```
 
 L'exécutable se trouve ensuite dans `target/release`.
+
+Les tests de la base en ligne ont besoin d'un serveur jetable, où ils créent des
+bases sans les supprimer. Sans lui, ils ne vérifient rien :
+
+```
+docker run -d -e MYSQL_ROOT_PASSWORD=test -p 3306:3306 mysql:8.4
+WIKI_TEST_MYSQL=root:test@127.0.0.1:3306 cargo test base
+```
+
+Le workflow « MySQL » les lance sur GitHub quand le stockage change.
 
 ## Publier une version
 
@@ -127,15 +174,18 @@ crée la release avec un `.zip` qui contient seulement cet exécutable.
 
 | Fichier | Rôle |
 |---|---|
-| `src/base.rs` | Stockage SQLite et recherche |
+| `src/base.rs` | Stockage et recherche |
+| `src/base/moteur.rs` | Requêtes à SQLite ou à MySQL |
+| `src/base/en_ligne.rs` | Connexion à MySQL, ses tables et ses images |
 | `src/base/echange.rs` | Export et import dans un fichier |
 | `src/markdown.rs` | Analyse et affichage du Markdown |
 | `src/application.rs` | Interface |
+| `src/connexion.rs` | Choix de la base, gardé dans les données |
 | `src/calendrier.rs` | Dates en français et choix d'un jour |
 | `src/outils.rs` | Barres d'outils Markdown de l'éditeur |
 | `src/images.rs` | Copie des images choisies dans l'éditeur |
 | `src/apparence.rs` | Polices et couleurs |
 | `src/texte.rs` | Comparaison sans casse ni accents |
 
-Le schéma de la base n'utilise que des types et contraintes présents aussi dans
-MySQL, en vue d'un futur export en ligne.
+Le schéma existe en deux versions, pour SQLite dans `src/base.rs` et pour MySQL
+dans `src/base/en_ligne.rs` : elles se modifient ensemble.

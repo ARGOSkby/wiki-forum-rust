@@ -1,22 +1,24 @@
-//! Stockage des pages dans un fichier SQLite.
+//! Stockage des pages, dans un fichier SQLite ou dans une base MySQL distante.
 //!
-//! Le schéma se limite à des types et contraintes qui existent aussi dans
-//! MySQL, pour permettre un export ultérieur. Les colonnes `cle` contiennent le
-//! nom sans casse ni accents : leur unicité évite les doublons que MySQL
-//! refuserait, ses comparaisons ignorant par défaut la casse et les accents.
-//! `contenu_cle` ne sert qu'à la recherche locale et n'a pas à être exportée.
+//! Les deux bases ont les mêmes tables. Les colonnes `cle` contiennent le nom
+//! sans casse ni accents : leur unicité évite les doublons. `contenu_cle` est
+//! le contenu écrit de la même façon, pour la recherche. Le schéma de la base
+//! MySQL se trouve dans [`en_ligne`] : le modifier en même temps que celui-ci.
 
 pub mod echange;
+pub mod en_ligne;
+mod moteur;
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt, io,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use chrono::{DateTime, NaiveDate, Utc};
-use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
+use moteur::{Ligne, Moteur, Valeur, valeurs};
+use rusqlite::Connection;
 
 use crate::{
     markdown,
@@ -105,6 +107,13 @@ pub enum Erreur {
     },
     Fichier(PathBuf, io::Error),
     Sqlite(rusqlite::Error),
+    Mysql(mysql::Error),
+    /// La connexion à la base en ligne s'est fermée pendant un enregistrement.
+    ConnexionPerdue,
+    /// La base en ligne contient déjà cette table, d'un autre logiciel.
+    BaseOccupee(String),
+    /// Une colonne de la base ne contient pas ce qui est prévu.
+    ValeurInattendue,
 }
 
 impl fmt::Display for Erreur {
@@ -128,7 +137,8 @@ impl fmt::Display for Erreur {
             Self::FichierDuWiki => {
                 write!(
                     f,
-                    "Ce fichier est la base que l'application utilise. Choisissez-en un autre."
+                    "Ce fichier est la base que l'application garde sur ce PC. Choisissez-en un \
+                     autre."
                 )
             }
             Self::ImageInvalide(nom) => {
@@ -149,6 +159,20 @@ impl fmt::Display for Erreur {
                 write!(f, "Impossible de lire ou d'écrire {} : {e}", chemin.display())
             }
             Self::Sqlite(e) => write!(f, "Erreur de la base de données : {e}"),
+            Self::Mysql(e) => f.write_str(&en_ligne::expliquer(e)),
+            Self::ConnexionPerdue => {
+                write!(f, "La connexion à la base en ligne a été coupée. Réessayez.")
+            }
+            Self::BaseOccupee(table) => {
+                write!(
+                    f,
+                    "Cette base contient déjà une table « {table} » d'un autre logiciel. \
+                     Choisissez une base vide, réservée au wiki."
+                )
+            }
+            Self::ValeurInattendue => {
+                write!(f, "La base contient une donnée que l'application ne comprend pas.")
+            }
         }
     }
 }
@@ -158,6 +182,12 @@ impl std::error::Error for Erreur {}
 impl From<rusqlite::Error> for Erreur {
     fn from(e: rusqlite::Error) -> Self {
         Self::Sqlite(e)
+    }
+}
+
+impl From<mysql::Error> for Erreur {
+    fn from(e: mysql::Error) -> Self {
+        Self::Mysql(e)
     }
 }
 
@@ -262,12 +292,18 @@ pub struct Nombres {
 }
 
 pub struct Base {
-    connexion: Connection,
+    moteur: Moteur,
 }
 
 impl Base {
     pub fn ouvrir(chemin: &Path) -> Resultat<Self> {
         Self::initialiser(Connection::open(chemin)?)
+    }
+
+    /// Base inutilisable, qui occupe la place de la vraie pendant qu'une
+    /// longue opération s'en sert.
+    pub fn absente() -> Resultat<Self> {
+        Ok(Self { moteur: Moteur::Sqlite(Connection::open_in_memory()?) })
     }
 
     fn initialiser(mut connexion: Connection) -> Resultat<Self> {
@@ -285,73 +321,76 @@ impl Base {
             tx.pragma_update(None, "user_version", VERSION_SCHEMA)?;
         }
         tx.commit()?;
-        Ok(Self { connexion })
+        Ok(Self { moteur: Moteur::Sqlite(connexion) })
+    }
+
+    /// Exécute `f` sans qu'un autre PC puisse écrire entre-temps.
+    pub fn en_une_fois<T>(&self, f: impl FnOnce() -> Resultat<T>) -> Resultat<T> {
+        self.moteur.transaction(f)
     }
 
     /// Crée la page si `id` vaut `None`, la modifie sinon. Renvoie son id.
     /// L'ancien état d'une page modifiée rejoint son historique.
     pub fn enregistrer(&mut self, id: Option<i64>, saisie: &Saisie) -> Resultat<i64> {
         let (titre, cle) = titre_et_cle(&saisie.titre)?;
-        let tx = self.connexion.transaction()?;
-        let homonyme: Option<String> = tx
-            .query_row(
-                "SELECT titre FROM pages WHERE cle = ?1 AND id IS NOT ?2",
-                params![cle, id],
-                |l| l.get(0),
-            )
-            .optional()?;
-        if let Some(homonyme) = homonyme {
-            return Err(Erreur::TitreDejaPris(homonyme));
-        }
+        let moteur = &self.moteur;
+        moteur.transaction_si(|| {
+            let homonyme: Option<String> = moteur.valeur(
+                "SELECT titre FROM pages WHERE cle = ? AND id <> ?",
+                valeurs![&cle, id.unwrap_or(0)],
+            )?;
+            if let Some(homonyme) = homonyme {
+                return Err(Erreur::TitreDejaPris(homonyme));
+            }
 
-        let maintenant = Utc::now().timestamp();
-        let contenu_cle = plier(&saisie.contenu);
-        let ancienne = id.map(|id| lire_page(&tx, id)).transpose()?;
-        let id = match id {
-            None => {
-                tx.execute(
+            let maintenant = Utc::now().timestamp();
+            let contenu = saisie.contenu.as_str();
+            let contenu_cle = plier(contenu);
+            let ancienne = id.map(|id| lire_page(moteur, id)).transpose()?;
+            let id = match id {
+                None => moteur.inserer(
                     "INSERT INTO pages
                          (titre, cle, contenu, contenu_cle, jour, cree_le, modifie_le)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-                    params![titre, cle, saisie.contenu, contenu_cle, saisie.jour, maintenant],
-                )?;
-                tx.last_insert_rowid()
-            }
-            Some(id) => {
-                tx.execute(
-                    "UPDATE pages SET titre = ?1, cle = ?2, contenu = ?3, contenu_cle = ?4,
-                                      categorie_id = NULL, jour = ?5, modifie_le = ?6
-                     WHERE id = ?7",
-                    params![titre, cle, saisie.contenu, contenu_cle, saisie.jour, maintenant, id],
-                )?;
-                tx.execute("DELETE FROM page_tags WHERE page_id = ?1", [id])?;
-                // Avant de rattacher les étiquettes : la seule page d'une
-                // catégorie peut ainsi en corriger la casse ou les accents.
-                supprimer_etiquettes_inutilisees(&tx)?;
-                id
-            }
-        };
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    valeurs![titre, cle, contenu, contenu_cle, saisie.jour, maintenant, maintenant],
+                )?,
+                Some(id) => {
+                    moteur.executer(
+                        "UPDATE pages SET titre = ?, cle = ?, contenu = ?, contenu_cle = ?,
+                                          categorie_id = NULL, jour = ?, modifie_le = ?
+                         WHERE id = ?",
+                        valeurs![titre, cle, contenu, contenu_cle, saisie.jour, maintenant, id],
+                    )?;
+                    moteur.executer("DELETE FROM page_tags WHERE page_id = ?", valeurs![id])?;
+                    // Avant de rattacher les étiquettes : la seule page d'une
+                    // catégorie peut ainsi en corriger la casse ou les accents.
+                    supprimer_etiquettes_inutilisees(moteur)?;
+                    id
+                }
+            };
 
-        rattacher(&tx, id, &saisie.categorie, saisie.tags.iter().map(String::as_str))?;
-        if let Some(ancienne) = ancienne {
-            let saisie = ancienne.saisie();
-            // Enregistrer sans rien changer n'encombre pas l'historique, et la
-            // page garde sa date.
-            if saisie == lire_page(&tx, id)?.saisie() {
-                tx.rollback()?;
-                return Ok(id);
+            rattacher(moteur, id, &saisie.categorie, &saisie.tags)?;
+            if let Some(ancienne) = ancienne {
+                let saisie = ancienne.saisie();
+                // Enregistrer sans rien changer n'encombre pas l'historique, et
+                // la page garde sa date.
+                if saisie == lire_page(moteur, id)?.saisie() {
+                    return Ok((id, false));
+                }
+                ajouter_versions(moteur, [(id, &saisie, ancienne.modifie_le)])?;
             }
-            ajouter_version(&tx, id, &saisie, ancienne.modifie_le)?;
-        }
-        tx.commit()?;
-        Ok(id)
+            Ok((id, true))
+        })
     }
 
     /// Anciennes versions d'une page, de la plus récente à la plus ancienne.
     pub fn versions(&self, page: i64) -> Resultat<Vec<Version>> {
-        let mut versions = lire_versions(&self.connexion, page)?;
-        versions.reverse();
-        Ok(versions)
+        let lignes = self.moteur.lignes(
+            "SELECT page_id, id, titre, contenu, categorie, tags, jour, modifie_le
+             FROM versions WHERE page_id = ? ORDER BY id DESC",
+            valeurs![page],
+        )?;
+        lignes.into_iter().map(|l| Ok(version(l)?.1)).collect()
     }
 
     /// Remet une page dans l'état d'une ancienne version. Son état actuel
@@ -360,20 +399,18 @@ impl Base {
     pub fn restaurer(&mut self, page: i64, version: &Version) -> Resultat<()> {
         let actuelle = self.lire(page)?;
         let mut saisie = version.saisie.clone();
-        let titre_pris: bool = self.connexion.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pages WHERE cle = ?1 AND id <> ?2)",
-            params![plier(&saisie.titre), page],
-            |l| l.get(0),
+        let titre_pris: Option<i64> = self.moteur.valeur(
+            "SELECT id FROM pages WHERE cle = ? AND id <> ? LIMIT 1",
+            valeurs![plier(&saisie.titre), page],
         )?;
-        if titre_pris {
+        if titre_pris.is_some() {
             saisie.titre = actuelle.titre;
         }
-        let jour_pris: bool = self.connexion.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pages WHERE jour = ?1 AND id <> ?2)",
-            params![saisie.jour, page],
-            |l| l.get(0),
+        let jour_pris: Option<i64> = self.moteur.valeur(
+            "SELECT id FROM pages WHERE jour = ? AND id <> ? LIMIT 1",
+            valeurs![saisie.jour, page],
         )?;
-        if jour_pris {
+        if jour_pris.is_some() {
             saisie.jour = actuelle.jour;
         }
         self.enregistrer(Some(page), &saisie)?;
@@ -381,40 +418,30 @@ impl Base {
     }
 
     pub fn supprimer(&mut self, id: i64) -> Resultat<()> {
-        let tx = self.connexion.transaction()?;
-        tx.execute("DELETE FROM pages WHERE id = ?1", [id])?;
-        supprimer_etiquettes_inutilisees(&tx)?;
-        tx.commit()?;
-        Ok(())
+        self.moteur.transaction(|| {
+            self.moteur.executer("DELETE FROM pages WHERE id = ?", valeurs![id])?;
+            supprimer_etiquettes_inutilisees(&self.moteur)
+        })
     }
 
     pub fn lire(&self, id: i64) -> Resultat<Page> {
-        lire_page(&self.connexion, id)
+        lire_page(&self.moteur, id)
     }
 
     /// Page journalière de ce jour. S'il y en a plusieurs, la première ajoutée.
     pub fn page_du_jour(&self, jour: NaiveDate) -> Resultat<Option<i64>> {
-        Ok(self
-            .connexion
-            .query_row("SELECT id FROM pages WHERE jour = ?1 ORDER BY id LIMIT 1", [jour], |l| {
-                l.get(0)
-            })
-            .optional()?)
+        let sql = "SELECT id FROM pages WHERE jour = ? ORDER BY id LIMIT 1";
+        self.moteur.valeur(sql, valeurs![jour])
     }
 
     /// Page portant ce titre, sans tenir compte de la casse ni des accents.
     pub fn page_titree(&self, titre: &str) -> Resultat<Option<i64>> {
-        Ok(self
-            .connexion
-            .query_row("SELECT id FROM pages WHERE cle = ?1", [texte::cle(titre)], |l| l.get(0))
-            .optional()?)
+        self.moteur.valeur("SELECT id FROM pages WHERE cle = ?", valeurs![texte::cle(titre)])
     }
 
     /// Clés des titres de toutes les pages.
     pub fn cles(&self) -> Resultat<HashSet<String>> {
-        let mut requete = self.connexion.prepare_cached("SELECT cle FROM pages")?;
-        let cles = requete.query_map([], |l| l.get(0))?;
-        Ok(cles.collect::<Result<_, _>>()?)
+        self.moteur.colonne("SELECT cle FROM pages")
     }
 
     /// Id et titre des autres pages qui contiennent un lien vers celle-ci : par
@@ -422,16 +449,16 @@ impl Base {
     /// plus anciennes.
     pub fn renvois(&self, page: &Page) -> Resultat<Vec<(i64, String)>> {
         let cle = texte::cle(&page.titre);
-        let mut requete = self.connexion.prepare_cached(
-            "SELECT id, titre, contenu FROM pages WHERE id <> ?1 AND instr(contenu, '[[')
+        let lignes = self.moteur.lignes(
+            "SELECT id, titre, contenu FROM pages WHERE id <> ? AND instr(contenu, '[[') > 0
              ORDER BY jour IS NOT NULL, jour DESC, cle",
+            valeurs![page.id],
         )?;
-        let mut lignes = requete.query([page.id])?;
         let mut renvois = Vec::new();
-        while let Some(ligne) = lignes.next()? {
-            let contenu: String = ligne.get(2)?;
+        for mut ligne in lignes {
+            let contenu: String = ligne.lire(2)?;
             if markdown::pages_liees(&contenu).contains(&cle) {
-                renvois.push((ligne.get(0)?, ligne.get(1)?));
+                renvois.push((ligne.lire(0)?, ligne.lire(1)?));
             }
         }
         Ok(renvois)
@@ -439,10 +466,7 @@ impl Base {
 
     /// Jours qui ont une page journalière.
     pub fn jours(&self) -> Resultat<BTreeSet<NaiveDate>> {
-        let mut requete =
-            self.connexion.prepare_cached("SELECT jour FROM pages WHERE jour IS NOT NULL")?;
-        let jours = requete.query_map([], |l| l.get(0))?;
-        Ok(jours.collect::<Result<_, _>>()?)
+        self.moteur.colonne("SELECT jour FROM pages WHERE jour IS NOT NULL")
     }
 
     /// Pages correspondant au filtre. Chaque mot cherché doit figurer dans le
@@ -453,15 +477,16 @@ impl Base {
         let mots: Vec<String> =
             plier(&filtre.texte).split_whitespace().take(16).map(str::to_owned).collect();
 
-        let mut conditions = vec!["1".to_owned()];
-        let mut score = Vec::new();
-        for n in 1..=mots.len() {
-            conditions.push(format!(
-                "(instr(p.cle, ?{n}) OR instr(p.contenu_cle, ?{n}) OR instr(c.cle, ?{n})
+        let mut conditions = vec!["1 = 1".to_owned()];
+        let mut valeurs: Vec<Valeur> = Vec::new();
+        for mot in &mots {
+            conditions.push(
+                "(instr(p.cle, ?) > 0 OR instr(p.contenu_cle, ?) > 0 OR instr(c.cle, ?) > 0
                   OR EXISTS (SELECT 1 FROM page_tags pt JOIN tags t ON t.id = pt.tag_id
-                             WHERE pt.page_id = p.id AND instr(t.cle, ?{n})))"
-            ));
-            score.push(format!("(instr(p.cle, ?{n}) > 0)"));
+                             WHERE pt.page_id = p.id AND instr(t.cle, ?) > 0))"
+                    .to_owned(),
+            );
+            valeurs.extend(std::iter::repeat_n(Valeur::from(mot), 4));
         }
         match filtre.categorie {
             FiltreCategorie::Toutes => {}
@@ -479,8 +504,12 @@ impl Base {
         let tri = match filtre.journal {
             Some(Ordre::RecentesDAbord) => "p.jour DESC, p.id DESC".to_owned(),
             Some(Ordre::AnciennesDAbord) => "p.jour, p.id".to_owned(),
-            None if score.is_empty() => "p.modifie_le DESC, p.id DESC".to_owned(),
-            None => format!("{} DESC, p.modifie_le DESC, p.id DESC", score.join(" + ")),
+            None if mots.is_empty() => "p.modifie_le DESC, p.id DESC".to_owned(),
+            None => {
+                valeurs.extend(mots.iter().map(Valeur::from));
+                let score = vec!["(instr(p.cle, ?) > 0)"; mots.len()].join(" + ");
+                format!("{score} DESC, p.modifie_le DESC, p.id DESC")
+            }
         };
         let sql = format!(
             "SELECT p.id, p.titre, p.contenu, c.id, c.nom, p.modifie_le, p.jour
@@ -489,23 +518,29 @@ impl Base {
             conditions.join(" AND "),
         );
 
-        let mut requete = self.connexion.prepare(&sql)?;
-        let mut apercus = requete
-            .query_map(params_from_iter(&mots), |l| {
-                let contenu: String = l.get(2)?;
-                Ok(Apercu {
-                    id: l.get(0)?,
-                    titre: l.get(1)?,
-                    categorie: categorie(l, 3)?,
-                    tags: Vec::new(),
-                    jour: l.get(6)?,
-                    modifie_le: date(l.get(5)?),
-                    extrait: extrait(&markdown::texte_brut(&contenu), &mots, LONGUEUR_EXTRAIT),
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for apercu in &mut apercus {
-            apercu.tags = tags_de(&self.connexion, apercu.id)?;
+        let mut apercus = Vec::new();
+        for mut l in self.moteur.lignes(&sql, valeurs)? {
+            let contenu: String = l.lire(2)?;
+            apercus.push(Apercu {
+                id: l.lire(0)?,
+                titre: l.lire(1)?,
+                categorie: categorie(&mut l, 3)?,
+                tags: Vec::new(),
+                jour: l.lire(6)?,
+                modifie_le: date(l.lire(5)?),
+                extrait: extrait(&markdown::texte_brut(&contenu), &mots, LONGUEUR_EXTRAIT),
+            });
+        }
+        if !apercus.is_empty() {
+            let ids: Vec<String> = apercus.iter().map(|a| a.id.to_string()).collect();
+            let mut tags = lire_tags(
+                &self.moteur,
+                &format!("WHERE pt.page_id IN ({})", ids.join(", ")),
+                vec![],
+            )?;
+            for apercu in &mut apercus {
+                apercu.tags = tags.remove(&apercu.id).unwrap_or_default();
+            }
         }
         Ok(apercus)
     }
@@ -514,7 +549,7 @@ impl Base {
     pub fn categories(&self) -> Resultat<Vec<(Etiquette, u32)>> {
         self.etiquettes(
             "SELECT c.id, c.nom, COUNT(*) FROM categories c JOIN pages p ON p.categorie_id = c.id
-             GROUP BY c.id ORDER BY c.cle",
+             GROUP BY c.id, c.nom, c.cle ORDER BY c.cle",
         )
     }
 
@@ -522,105 +557,142 @@ impl Base {
     pub fn tags(&self) -> Resultat<Vec<(Etiquette, u32)>> {
         self.etiquettes(
             "SELECT t.id, t.nom, COUNT(*) FROM tags t JOIN page_tags pt ON pt.tag_id = t.id
-             GROUP BY t.id ORDER BY t.cle",
+             GROUP BY t.id, t.nom, t.cle ORDER BY t.cle",
         )
     }
 
     pub fn compter(&self) -> Resultat<Nombres> {
-        Ok(self.connexion.query_row(
-            "SELECT COUNT(*), COUNT(*) - COUNT(categorie_id), COUNT(jour) FROM pages",
-            [],
-            |l| {
-                Ok(Nombres { total: l.get(0)?, sans_categorie: l.get(1)?, journalieres: l.get(2)? })
-            },
-        )?)
+        let mut ligne = self
+            .moteur
+            .ligne(
+                "SELECT COUNT(*), COUNT(*) - COUNT(categorie_id), COUNT(jour) FROM pages",
+                vec![],
+            )?
+            .ok_or(Erreur::ValeurInattendue)?;
+        Ok(Nombres {
+            total: ligne.lire(0)?,
+            sans_categorie: ligne.lire(1)?,
+            journalieres: ligne.lire(2)?,
+        })
     }
 
     fn etiquettes(&self, sql: &str) -> Resultat<Vec<(Etiquette, u32)>> {
-        let mut requete = self.connexion.prepare_cached(sql)?;
-        let lignes = requete
-            .query_map([], |l| Ok((Etiquette { id: l.get(0)?, nom: l.get(1)? }, l.get(2)?)))?;
-        Ok(lignes.collect::<Result<_, _>>()?)
+        let lignes = self.moteur.lignes(sql, vec![])?;
+        lignes
+            .into_iter()
+            .map(|mut l| Ok((Etiquette { id: l.lire(0)?, nom: l.lire(1)? }, l.lire(2)?)))
+            .collect()
     }
 }
 
-fn lire_page(connexion: &Connection, id: i64) -> Resultat<Page> {
-    let page = connexion
-        .query_row(
-            "SELECT p.titre, p.contenu, c.id, c.nom, p.cree_le, p.modifie_le, p.jour
-             FROM pages p LEFT JOIN categories c ON c.id = p.categorie_id
-             WHERE p.id = ?1",
-            [id],
-            |l| {
-                Ok(Page {
-                    id,
-                    titre: l.get(0)?,
-                    contenu: l.get(1)?,
-                    categorie: categorie(l, 2)?,
-                    tags: Vec::new(),
-                    jour: l.get(6)?,
-                    cree_le: date(l.get(4)?),
-                    modifie_le: date(l.get(5)?),
-                })
-            },
-        )
-        .optional()?
-        .ok_or(Erreur::PageIntrouvable)?;
-    Ok(Page { tags: tags_de(connexion, id)?, ..page })
+/// Pages complètes, à la suite desquelles une condition peut être ajoutée.
+const LIRE_PAGES: &str = "
+SELECT p.id, p.titre, p.contenu, c.id, c.nom, p.cree_le, p.modifie_le, p.jour
+FROM pages p LEFT JOIN categories c ON c.id = p.categorie_id";
+
+fn page(mut l: Ligne) -> Resultat<Page> {
+    Ok(Page {
+        id: l.lire(0)?,
+        titre: l.lire(1)?,
+        contenu: l.lire(2)?,
+        categorie: categorie(&mut l, 3)?,
+        tags: Vec::new(),
+        jour: l.lire(7)?,
+        cree_le: date(l.lire(5)?),
+        modifie_le: date(l.lire(6)?),
+    })
 }
 
-fn tags_de(connexion: &Connection, page: i64) -> Resultat<Vec<Etiquette>> {
-    let mut requete = connexion.prepare_cached(
-        "SELECT t.id, t.nom FROM tags t JOIN page_tags pt ON pt.tag_id = t.id
-         WHERE pt.page_id = ?1 ORDER BY t.cle",
-    )?;
-    let lignes = requete.query_map([page], |l| Ok(Etiquette { id: l.get(0)?, nom: l.get(1)? }))?;
-    Ok(lignes.collect::<Result<_, _>>()?)
+fn lire_page(moteur: &Moteur, id: i64) -> Resultat<Page> {
+    let ligne = moteur.ligne(&format!("{LIRE_PAGES} WHERE p.id = ?"), valeurs![id])?;
+    let page = page(ligne.ok_or(Erreur::PageIntrouvable)?)?;
+    let mut tags = lire_tags(moteur, "WHERE pt.page_id = ?", valeurs![id])?;
+    Ok(Page { tags: tags.remove(&id).unwrap_or_default(), ..page })
 }
 
-/// Anciennes versions d'une page, dans l'ordre où elles ont été remplacées.
-fn lire_versions(connexion: &Connection, page: i64) -> Resultat<Vec<Version>> {
-    let mut requete = connexion.prepare_cached(
-        "SELECT id, titre, contenu, categorie, tags, jour, modifie_le
-         FROM versions WHERE page_id = ?1 ORDER BY id",
-    )?;
-    let lignes = requete.query_map([page], |l| {
-        let tags: String = l.get(4)?;
-        Ok(Version {
-            id: l.get(0)?,
-            saisie: Saisie {
-                titre: l.get(1)?,
-                contenu: l.get(2)?,
-                categorie: l.get(3)?,
-                tags: separer_tags(&tags),
-                jour: l.get(5)?,
-            },
-            modifie_le: date(l.get(6)?),
+/// Toutes les pages, sans leur historique.
+fn lire_pages(moteur: &Moteur) -> Resultat<Vec<Page>> {
+    let mut tags = lire_tags(moteur, "", vec![])?;
+    let lignes = moteur.lignes(&format!("{LIRE_PAGES} ORDER BY p.id"), vec![])?;
+    lignes
+        .into_iter()
+        .map(|l| {
+            let page = page(l)?;
+            Ok(Page { tags: tags.remove(&page.id).unwrap_or_default(), ..page })
         })
-    })?;
-    Ok(lignes.collect::<Result<_, _>>()?)
+        .collect()
 }
 
-fn ajouter_version(
-    tx: &Transaction,
-    page: i64,
-    saisie: &Saisie,
-    modifie_le: DateTime<Utc>,
+/// Tags de chaque page, par ordre alphabétique.
+fn lire_tags(
+    moteur: &Moteur,
+    condition: &str,
+    valeurs: Vec<Valeur>,
+) -> Resultat<HashMap<i64, Vec<Etiquette>>> {
+    let sql = format!(
+        "SELECT pt.page_id, t.id, t.nom FROM page_tags pt JOIN tags t ON t.id = pt.tag_id
+         {condition} ORDER BY t.cle"
+    );
+    let mut tags: HashMap<i64, Vec<Etiquette>> = HashMap::new();
+    for mut l in moteur.lignes(&sql, valeurs)? {
+        tags.entry(l.lire(0)?).or_default().push(Etiquette { id: l.lire(1)?, nom: l.lire(2)? });
+    }
+    Ok(tags)
+}
+
+/// Une ancienne version et l'id de sa page.
+fn version(mut l: Ligne) -> Resultat<(i64, Version)> {
+    let tags: String = l.lire(5)?;
+    let version = Version {
+        id: l.lire(1)?,
+        saisie: Saisie {
+            titre: l.lire(2)?,
+            contenu: l.lire(3)?,
+            categorie: l.lire(4)?,
+            tags: separer_tags(&tags),
+            jour: l.lire(6)?,
+        },
+        modifie_le: date(l.lire(7)?),
+    };
+    Ok((l.lire(0)?, version))
+}
+
+/// Anciennes versions de toutes les pages, dans l'ordre où elles ont été
+/// remplacées.
+fn lire_versions(moteur: &Moteur) -> Resultat<HashMap<i64, Vec<Version>>> {
+    let lignes = moteur.lignes(
+        "SELECT page_id, id, titre, contenu, categorie, tags, jour, modifie_le
+         FROM versions ORDER BY id",
+        vec![],
+    )?;
+    let mut versions: HashMap<i64, Vec<Version>> = HashMap::new();
+    for ligne in lignes {
+        let (page, version) = version(ligne)?;
+        versions.entry(page).or_default().push(version);
+    }
+    Ok(versions)
+}
+
+/// Chaque version est précédée de l'id de sa page et suivie de sa date.
+fn ajouter_versions<'a>(
+    moteur: &Moteur,
+    versions: impl IntoIterator<Item = (i64, &'a Saisie, DateTime<Utc>)>,
 ) -> Resultat<()> {
-    tx.execute(
-        "INSERT INTO versions (page_id, titre, contenu, categorie, tags, jour, modifie_le)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
+    let lignes = versions.into_iter().map(|(page, saisie, modifie_le)| {
+        valeurs![
             page,
-            saisie.titre,
-            saisie.contenu,
-            saisie.categorie,
+            &saisie.titre,
+            &saisie.contenu,
+            &saisie.categorie,
             saisie.tags.join(", "),
             saisie.jour,
             modifie_le.timestamp()
-        ],
-    )?;
-    Ok(())
+        ]
+    });
+    moteur.inserer_lot(
+        "INSERT INTO versions (page_id, titre, contenu, categorie, tags, jour, modifie_le)",
+        lignes.collect(),
+    )
 }
 
 /// Tags écrits à la suite, séparés par des virgules.
@@ -646,58 +718,64 @@ fn verifier_longueur(nom: &str) -> Resultat<()> {
     Ok(())
 }
 
+/// Id de chaque ligne de la table d'après sa clé.
+fn ids_par_cle(moteur: &Moteur, table: &str) -> Resultat<HashMap<String, i64>> {
+    let lignes = moteur.lignes(&format!("SELECT cle, id FROM {table}"), vec![])?;
+    lignes.into_iter().map(|mut l| Ok((l.lire(0)?, l.lire(1)?))).collect()
+}
+
 /// Id de la catégorie ou du tag portant ce nom, créé au besoin. `None` si le
 /// nom est vide.
-fn etiquette(tx: &Transaction, table: &str, nom: &str) -> Resultat<Option<i64>> {
+fn etiquette(moteur: &Moteur, table: &str, nom: &str) -> Resultat<Option<i64>> {
     let nom = nettoyer(nom);
     let cle = plier(&nom);
     if cle.is_empty() {
         return Ok(None);
     }
     verifier_longueur(&nom)?;
-    let existant = tx
-        .query_row(&format!("SELECT id FROM {table} WHERE cle = ?1"), [&cle], |l| l.get(0))
-        .optional()?;
+    let existant =
+        moteur.valeur(&format!("SELECT id FROM {table} WHERE cle = ?"), valeurs![&cle])?;
     if existant.is_some() {
         return Ok(existant);
     }
-    tx.execute(&format!("INSERT INTO {table} (nom, cle) VALUES (?1, ?2)"), [&nom, &cle])?;
-    Ok(Some(tx.last_insert_rowid()))
+    moteur
+        .inserer(&format!("INSERT INTO {table} (nom, cle) VALUES (?, ?)"), valeurs![nom, cle])
+        .map(Some)
 }
 
 /// Donne sa catégorie et ses tags à une page qui n'en a pas encore.
-fn rattacher<'a>(
-    tx: &Transaction,
-    page: i64,
-    categorie: &str,
-    tags: impl IntoIterator<Item = &'a str>,
-) -> Resultat<()> {
-    if let Some(categorie) = etiquette(tx, "categories", categorie)? {
-        tx.execute("UPDATE pages SET categorie_id = ?1 WHERE id = ?2", [categorie, page])?;
+fn rattacher(moteur: &Moteur, page: i64, categorie: &str, tags: &[String]) -> Resultat<()> {
+    if let Some(categorie) = etiquette(moteur, "categories", categorie)? {
+        moteur.executer(
+            "UPDATE pages SET categorie_id = ? WHERE id = ?",
+            valeurs![categorie, page],
+        )?;
     }
+    // Un même tag peut être écrit deux fois.
+    let mut ids = BTreeSet::new();
     for tag in tags {
-        if let Some(tag) = etiquette(tx, "tags", tag)? {
-            tx.execute(
-                "INSERT OR IGNORE INTO page_tags (page_id, tag_id) VALUES (?1, ?2)",
-                [page, tag],
-            )?;
-        }
+        ids.extend(etiquette(moteur, "tags", tag)?);
     }
-    Ok(())
+    let lignes = ids.into_iter().map(|tag| valeurs![page, tag]).collect();
+    moteur.inserer_lot("INSERT INTO page_tags (page_id, tag_id)", lignes)
 }
 
-fn supprimer_etiquettes_inutilisees(tx: &Transaction) -> rusqlite::Result<()> {
-    tx.execute_batch(
+fn supprimer_etiquettes_inutilisees(moteur: &Moteur) -> Resultat<()> {
+    moteur.executer(
         "DELETE FROM categories WHERE NOT EXISTS
-             (SELECT 1 FROM pages WHERE categorie_id = categories.id);
-         DELETE FROM tags WHERE NOT EXISTS
-             (SELECT 1 FROM page_tags WHERE tag_id = tags.id);",
+             (SELECT 1 FROM pages WHERE categorie_id = categories.id)",
+        vec![],
+    )?;
+    moteur.executer(
+        "DELETE FROM tags WHERE NOT EXISTS
+             (SELECT 1 FROM page_tags WHERE tag_id = tags.id)",
+        vec![],
     )
 }
 
-fn categorie(ligne: &rusqlite::Row, colonne: usize) -> rusqlite::Result<Option<Etiquette>> {
-    Ok(match ligne.get(colonne)? {
-        Some(id) => Some(Etiquette { id, nom: ligne.get(colonne + 1)? }),
+fn categorie(ligne: &mut Ligne, colonne: usize) -> Resultat<Option<Etiquette>> {
+    Ok(match ligne.lire(colonne)? {
+        Some(id) => Some(Etiquette { id, nom: ligne.lire(colonne + 1)? }),
         None => None,
     })
 }
@@ -726,8 +804,10 @@ fn creer_version_1(chemin: &Path) {
 mod tests {
     use super::*;
 
+    /// Une base vide, en ligne si un serveur est prévu pour les tests.
     fn base() -> Base {
-        Base::initialiser(Connection::open_in_memory().unwrap()).unwrap()
+        en_ligne::tests::base()
+            .unwrap_or_else(|| Base::initialiser(Connection::open_in_memory().unwrap()).unwrap())
     }
 
     fn saisie(titre: &str, contenu: &str, categorie: &str, tags: &[&str]) -> Saisie {
@@ -905,7 +985,7 @@ mod tests {
         let id = b.enregistrer(None, &saisie("A", "un", "Cat", &["x", "y"])).unwrap();
         assert_eq!(b.versions(id).unwrap(), []);
         // Enregistrer sans rien changer n'ajoute pas de version et garde la date.
-        b.connexion.execute("UPDATE pages SET modifie_le = 1000", []).unwrap();
+        b.moteur.executer("UPDATE pages SET modifie_le = 1000", vec![]).unwrap();
         b.enregistrer(Some(id), &saisie(" A ", "un", "Cat", &["y", "x"])).unwrap();
         assert_eq!(b.versions(id).unwrap(), []);
         assert_eq!(b.lire(id).unwrap().modifie_le.timestamp(), 1000);
@@ -930,9 +1010,8 @@ mod tests {
 
         // L'historique disparaît avec sa page.
         b.supprimer(id).unwrap();
-        let reste: u32 =
-            b.connexion.query_row("SELECT COUNT(*) FROM versions", [], |l| l.get(0)).unwrap();
-        assert_eq!(reste, 0);
+        let reste: Option<u32> = b.moteur.valeur("SELECT COUNT(*) FROM versions", vec![]).unwrap();
+        assert_eq!(reste, Some(0));
         assert!(matches!(b.restaurer(id, &versions[0]), Err(Erreur::PageIntrouvable)));
     }
 
