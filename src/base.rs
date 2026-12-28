@@ -9,12 +9,13 @@
 pub mod echange;
 
 use std::{
+    collections::BTreeSet,
     fmt, io,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 
 use crate::{
@@ -22,8 +23,10 @@ use crate::{
     texte::{extrait, nettoyer, plier},
 };
 
-const VERSION_SCHEMA: i64 = 1;
-const SCHEMA: &str = "
+/// L'étape `n` fait passer le schéma de la version `n` à la version `n + 1`. Ne
+/// jamais modifier une étape déjà publiée : des bases l'ont déjà suivie.
+const MIGRATIONS: [&str; 2] = [
+    "
 CREATE TABLE categories (
     id   INTEGER PRIMARY KEY AUTOINCREMENT,
     nom  VARCHAR(200) NOT NULL,
@@ -52,7 +55,15 @@ CREATE TABLE page_tags (
     PRIMARY KEY (page_id, tag_id)
 );
 CREATE INDEX page_tags_tag ON page_tags(tag_id);
-";
+",
+    // Jour d'une page journalière, NULL pour les autres pages. Un import peut
+    // apporter une seconde page pour le même jour, d'où l'index non unique.
+    "
+ALTER TABLE pages ADD COLUMN jour DATE;
+CREATE INDEX pages_jour ON pages(jour);
+",
+];
+const VERSION_SCHEMA: i64 = MIGRATIONS.len() as i64;
 
 pub const LONGUEUR_MAX_NOM: usize = 200;
 pub const LIMITE_RESULTATS: usize = 200;
@@ -123,6 +134,8 @@ pub struct Saisie {
     /// Vide si la page n'a pas de catégorie.
     pub categorie: String,
     pub tags: Vec<String>,
+    /// Pour une page journalière.
+    pub jour: Option<NaiveDate>,
 }
 
 #[derive(Clone, Debug)]
@@ -132,6 +145,7 @@ pub struct Page {
     pub contenu: String,
     pub categorie: Option<Etiquette>,
     pub tags: Vec<Etiquette>,
+    pub jour: Option<NaiveDate>,
     pub cree_le: DateTime<Utc>,
     pub modifie_le: DateTime<Utc>,
 }
@@ -143,6 +157,7 @@ pub struct Apercu {
     pub titre: String,
     pub categorie: Option<Etiquette>,
     pub tags: Vec<Etiquette>,
+    pub jour: Option<NaiveDate>,
     pub modifie_le: DateTime<Utc>,
     pub extrait: String,
 }
@@ -162,12 +177,30 @@ pub enum FiltreCategorie {
     Une(i64),
 }
 
+/// Ordre des pages journalières.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Ordre {
+    #[default]
+    RecentesDAbord,
+    AnciennesDAbord,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Filtre {
     pub texte: String,
     pub categorie: FiltreCategorie,
     /// La page doit porter tous ces tags.
     pub tags: Vec<i64>,
+    /// Seulement les pages journalières, triées par date.
+    pub journal: Option<Ordre>,
+}
+
+/// Nombre de pages du wiki.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Nombres {
+    pub total: u32,
+    pub sans_categorie: u32,
+    pub journalieres: u32,
 }
 
 pub struct Base {
@@ -186,13 +219,12 @@ impl Base {
         // ouvertes en même temps ne créeront pas le schéma deux fois.
         let tx = connexion.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |l| l.get(0))?;
-        match version {
-            0 => {
-                tx.execute_batch(SCHEMA)?;
-                tx.pragma_update(None, "user_version", VERSION_SCHEMA)?;
-            }
-            VERSION_SCHEMA => {}
-            _ => return Err(Erreur::VersionTropRecente),
+        let etapes = usize::try_from(version).ok().and_then(|v| MIGRATIONS.get(v..));
+        for etape in etapes.ok_or(Erreur::VersionTropRecente)? {
+            tx.execute_batch(etape)?;
+        }
+        if version != VERSION_SCHEMA {
+            tx.pragma_update(None, "user_version", VERSION_SCHEMA)?;
         }
         tx.commit()?;
         Ok(Self { connexion })
@@ -218,18 +250,19 @@ impl Base {
         let id = match id {
             None => {
                 tx.execute(
-                    "INSERT INTO pages (titre, cle, contenu, contenu_cle, cree_le, modifie_le)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                    params![titre, cle, saisie.contenu, contenu_cle, maintenant],
+                    "INSERT INTO pages
+                         (titre, cle, contenu, contenu_cle, jour, cree_le, modifie_le)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                    params![titre, cle, saisie.contenu, contenu_cle, saisie.jour, maintenant],
                 )?;
                 tx.last_insert_rowid()
             }
             Some(id) => {
                 let modifiees = tx.execute(
                     "UPDATE pages SET titre = ?1, cle = ?2, contenu = ?3, contenu_cle = ?4,
-                                      categorie_id = NULL, modifie_le = ?5
-                     WHERE id = ?6",
-                    params![titre, cle, saisie.contenu, contenu_cle, maintenant, id],
+                                      categorie_id = NULL, jour = ?5, modifie_le = ?6
+                     WHERE id = ?7",
+                    params![titre, cle, saisie.contenu, contenu_cle, saisie.jour, maintenant, id],
                 )?;
                 if modifiees == 0 {
                     return Err(Erreur::PageIntrouvable);
@@ -259,9 +292,28 @@ impl Base {
         lire_page(&self.connexion, id)
     }
 
+    /// Page journalière de ce jour. S'il y en a plusieurs, la première ajoutée.
+    pub fn page_du_jour(&self, jour: NaiveDate) -> Resultat<Option<i64>> {
+        Ok(self
+            .connexion
+            .query_row("SELECT id FROM pages WHERE jour = ?1 ORDER BY id LIMIT 1", [jour], |l| {
+                l.get(0)
+            })
+            .optional()?)
+    }
+
+    /// Jours qui ont une page journalière.
+    pub fn jours(&self) -> Resultat<BTreeSet<NaiveDate>> {
+        let mut requete =
+            self.connexion.prepare_cached("SELECT jour FROM pages WHERE jour IS NOT NULL")?;
+        let jours = requete.query_map([], |l| l.get(0))?;
+        Ok(jours.collect::<Result<_, _>>()?)
+    }
+
     /// Pages correspondant au filtre. Chaque mot cherché doit figurer dans le
     /// titre, le contenu, la catégorie ou un tag. Les pages dont le titre
-    /// contient le plus de mots viennent d'abord, puis les plus récentes.
+    /// contient le plus de mots viennent d'abord, puis les plus récentes. Les
+    /// pages journalières, elles, suivent toujours l'ordre de leurs dates.
     pub fn rechercher(&self, filtre: &Filtre) -> Resultat<Vec<Apercu>> {
         let mots: Vec<String> =
             plier(&filtre.texte).split_whitespace().take(16).map(str::to_owned).collect();
@@ -286,12 +338,19 @@ impl Base {
                 "EXISTS (SELECT 1 FROM page_tags WHERE page_id = p.id AND tag_id = {tag})"
             ));
         }
-        let tri =
-            if score.is_empty() { String::new() } else { format!("{} DESC, ", score.join(" + ")) };
+        if filtre.journal.is_some() {
+            conditions.push("p.jour IS NOT NULL".into());
+        }
+        let tri = match filtre.journal {
+            Some(Ordre::RecentesDAbord) => "p.jour DESC, p.id DESC".to_owned(),
+            Some(Ordre::AnciennesDAbord) => "p.jour, p.id".to_owned(),
+            None if score.is_empty() => "p.modifie_le DESC, p.id DESC".to_owned(),
+            None => format!("{} DESC, p.modifie_le DESC, p.id DESC", score.join(" + ")),
+        };
         let sql = format!(
-            "SELECT p.id, p.titre, p.contenu, c.id, c.nom, p.modifie_le
+            "SELECT p.id, p.titre, p.contenu, c.id, c.nom, p.modifie_le, p.jour
              FROM pages p LEFT JOIN categories c ON c.id = p.categorie_id
-             WHERE {} ORDER BY {tri}p.modifie_le DESC, p.id DESC LIMIT {LIMITE_RESULTATS}",
+             WHERE {} ORDER BY {tri} LIMIT {LIMITE_RESULTATS}",
             conditions.join(" AND "),
         );
 
@@ -304,6 +363,7 @@ impl Base {
                     titre: l.get(1)?,
                     categorie: categorie(l, 3)?,
                     tags: Vec::new(),
+                    jour: l.get(6)?,
                     modifie_le: date(l.get(5)?),
                     extrait: extrait(&markdown::texte_brut(&contenu), &mots, LONGUEUR_EXTRAIT),
                 })
@@ -331,12 +391,13 @@ impl Base {
         )
     }
 
-    /// Nombre total de pages, et nombre de pages sans catégorie.
-    pub fn compter(&self) -> Resultat<(u32, u32)> {
+    pub fn compter(&self) -> Resultat<Nombres> {
         Ok(self.connexion.query_row(
-            "SELECT COUNT(*), COUNT(*) - COUNT(categorie_id) FROM pages",
+            "SELECT COUNT(*), COUNT(*) - COUNT(categorie_id), COUNT(jour) FROM pages",
             [],
-            |l| Ok((l.get(0)?, l.get(1)?)),
+            |l| {
+                Ok(Nombres { total: l.get(0)?, sans_categorie: l.get(1)?, journalieres: l.get(2)? })
+            },
         )?)
     }
 
@@ -351,7 +412,7 @@ impl Base {
 fn lire_page(connexion: &Connection, id: i64) -> Resultat<Page> {
     let page = connexion
         .query_row(
-            "SELECT p.titre, p.contenu, c.id, c.nom, p.cree_le, p.modifie_le
+            "SELECT p.titre, p.contenu, c.id, c.nom, p.cree_le, p.modifie_le, p.jour
              FROM pages p LEFT JOIN categories c ON c.id = p.categorie_id
              WHERE p.id = ?1",
             [id],
@@ -362,6 +423,7 @@ fn lire_page(connexion: &Connection, id: i64) -> Resultat<Page> {
                     contenu: l.get(1)?,
                     categorie: categorie(l, 2)?,
                     tags: Vec::new(),
+                    jour: l.get(6)?,
                     cree_le: date(l.get(4)?),
                     modifie_le: date(l.get(5)?),
                 })
@@ -459,6 +521,22 @@ fn date(secondes: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(secondes, 0).unwrap_or_default()
 }
 
+/// Crée une base telle que la laissait la version 0.4 de l'application.
+#[cfg(test)]
+fn creer_version_1(chemin: &Path) {
+    let connexion = Connection::open(chemin).unwrap();
+    connexion.execute_batch(MIGRATIONS[0]).unwrap();
+    connexion
+        .execute_batch(
+            "INSERT INTO categories (nom, cle) VALUES ('Cat', 'cat');
+             INSERT INTO pages
+                 (titre, cle, contenu, contenu_cle, categorie_id, cree_le, modifie_le)
+             VALUES ('Été', 'ete', 'texte', 'texte', 1, 1000, 2000);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,7 +551,12 @@ mod tests {
             contenu: contenu.into(),
             categorie: categorie.into(),
             tags: tags.iter().map(|t| t.to_string()).collect(),
+            jour: None,
         }
+    }
+
+    fn jour(texte: &str) -> NaiveDate {
+        texte.parse().unwrap()
     }
 
     fn titres(base: &Base, filtre: &Filtre) -> Vec<String> {
@@ -586,11 +669,69 @@ mod tests {
             texte: "mot".into(),
             categorie,
             tags: tags.to_vec(),
+            journal: None,
         };
         assert_eq!(titres(&b, &f(cat, &[])), ["B", "A"]);
         assert_eq!(titres(&b, &f(cat, &tags)), ["A"]);
         assert_eq!(titres(&b, &f(FiltreCategorie::Sans, &tags[..1])), ["C"]);
-        assert_eq!(b.compter().unwrap(), (3, 1));
+        assert_eq!(b.compter().unwrap(), Nombres { total: 3, sans_categorie: 1, journalieres: 0 });
+    }
+
+    #[test]
+    fn pages_journalieres_triees_par_date() {
+        let mut b = base();
+        // Créées dans le désordre, avec un changement d'année.
+        let mut ids = Vec::new();
+        for (titre, date) in [("B", "2026-12-31"), ("C", "2027-01-02"), ("A", "2026-02-10")] {
+            let saisie = Saisie { jour: Some(jour(date)), ..saisie(titre, "mot", "", &[]) };
+            ids.push(b.enregistrer(None, &saisie).unwrap());
+        }
+        b.enregistrer(None, &saisie("Mot", "", "", &[])).unwrap();
+
+        let journal = |ordre, texte: &str| Filtre {
+            texte: texte.into(),
+            journal: Some(ordre),
+            ..Filtre::default()
+        };
+        assert_eq!(titres(&b, &journal(Ordre::RecentesDAbord, "")), ["C", "B", "A"]);
+        assert_eq!(titres(&b, &journal(Ordre::AnciennesDAbord, "")), ["A", "B", "C"]);
+        // Une recherche garde l'ordre des dates.
+        assert_eq!(titres(&b, &journal(Ordre::AnciennesDAbord, "mot")), ["A", "B", "C"]);
+        // Les autres listes contiennent aussi les pages journalières.
+        assert_eq!(chercher(&b, "").len(), 4);
+        assert_eq!(b.compter().unwrap().journalieres, 3);
+        let dates = ["2026-02-10", "2026-12-31", "2027-01-02"].map(jour);
+        assert_eq!(b.jours().unwrap(), BTreeSet::from(dates));
+
+        assert_eq!(b.page_du_jour(jour("2026-12-31")).unwrap(), Some(ids[0]));
+        assert_eq!(b.page_du_jour(jour("2026-12-30")).unwrap(), None);
+        // Modifier une page peut changer son jour, ou le retirer.
+        let deplacee = Saisie { jour: Some(jour("2026-12-30")), ..saisie("B", "", "", &[]) };
+        b.enregistrer(Some(ids[0]), &deplacee).unwrap();
+        assert_eq!(b.lire(ids[0]).unwrap().jour, Some(jour("2026-12-30")));
+        b.enregistrer(Some(ids[0]), &saisie("B", "", "", &[])).unwrap();
+        assert_eq!(b.lire(ids[0]).unwrap().jour, None);
+        assert_eq!(b.compter().unwrap().journalieres, 2);
+    }
+
+    #[test]
+    fn une_ancienne_base_est_mise_a_jour() {
+        let dossier = tempfile::tempdir().unwrap();
+        let chemin = dossier.path().join("wiki.db");
+        creer_version_1(&chemin);
+        // La seconde ouverture ne refait pas la mise à jour.
+        for _ in 0..2 {
+            let mut b = Base::ouvrir(&chemin).unwrap();
+            let page = b.lire(1).unwrap();
+            assert_eq!((page.titre.as_str(), page.contenu.as_str()), ("Été", "texte"));
+            assert_eq!((page.categorie.unwrap().nom.as_str(), page.jour), ("Cat", None));
+            assert_eq!(chercher(&b, "ete"), ["Été"]);
+            let saisie = Saisie { jour: Some(jour("2026-12-28")), ..Default::default() };
+            let essai = Saisie { titre: "Essai".into(), ..saisie };
+            let id = b.enregistrer(None, &essai).unwrap();
+            assert_eq!(b.page_du_jour(jour("2026-12-28")).unwrap(), Some(id));
+            b.supprimer(id).unwrap();
+        }
     }
 
     #[test]

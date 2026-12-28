@@ -198,6 +198,10 @@ fn lire_source(source: &Connection) -> Resultat<(Vec<Page>, u32)> {
     }
     match source.pragma_query_value(None, "user_version", |l| l.get(0))? {
         VERSION_SCHEMA => {}
+        // Avant les pages journalières. Le fichier est en lecture seule : cette
+        // vue, qui passe avant la table, lui ajoute la colonne manquante.
+        1 => source
+            .execute_batch("CREATE TEMP VIEW pages AS SELECT *, NULL AS jour FROM main.pages")?,
         version if version > VERSION_SCHEMA => return Err(Erreur::VersionTropRecente),
         _ => return Err(Erreur::FichierInvalide),
     }
@@ -262,13 +266,14 @@ fn ajouter_pages(tx: &Transaction, pages: &[Page]) -> Resultat<Bilan> {
                 continue;
             }
             tx.execute(
-                "INSERT INTO pages (titre, cle, contenu, contenu_cle, cree_le, modifie_le)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO pages (titre, cle, contenu, contenu_cle, jour, cree_le, modifie_le)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     titre,
                     cle,
                     page.contenu,
                     plier(&page.contenu),
+                    page.jour,
                     page.cree_le.timestamp(),
                     page.modifie_le.timestamp()
                 ],
@@ -290,7 +295,7 @@ fn ajouter_pages(tx: &Transaction, pages: &[Page]) -> Resultat<Bilan> {
 fn meme_contenu(a: &Page, b: &Page) -> bool {
     let categorie = |page: &Page| page.categorie.as_ref().map(|c| plier(&c.nom));
     let tags = |page: &Page| page.tags.iter().map(|t| plier(&t.nom)).collect::<HashSet<_>>();
-    a.contenu == b.contenu && categorie(a) == categorie(b) && tags(a) == tags(b)
+    a.contenu == b.contenu && a.jour == b.jour && categorie(a) == categorie(b) && tags(a) == tags(b)
 }
 
 fn suffixe_de_copie(essai: usize) -> String {
@@ -407,6 +412,7 @@ mod tests {
                 contenu: contenu.into(),
                 categorie: categorie.into(),
                 tags: tags.iter().map(|t| t.to_string()).collect(),
+                jour: None,
             };
             self.base.enregistrer(None, &saisie).unwrap()
         }
@@ -512,7 +518,7 @@ mod tests {
         let import = Import::preparer(&mut b.base, &fichier).unwrap();
         assert_eq!((&import.ajout, import.pages(), import.images), (&attendu, 3, 2));
         // Préparer n'a rien changé.
-        assert_eq!(b.base.compter().unwrap().0, 2);
+        assert_eq!(b.base.compter().unwrap().total, 2);
         drop(import);
 
         let (bilan, _) = b.importer(&fichier, Mode::Ajouter);
@@ -572,6 +578,41 @@ mod tests {
     }
 
     #[test]
+    fn un_ancien_export_s_importe() {
+        let mut b = Wiki::nouveau();
+        let fichier = b.chemin("ancien.db");
+        creer_version_1(&fichier);
+        let (bilan, _) = b.importer(&fichier, Mode::Ajouter);
+        assert_eq!(bilan, Bilan { nouvelles: 1, ..Default::default() });
+        assert_eq!(b.pages(), ["Été|texte|Cat|"]);
+    }
+
+    #[test]
+    fn les_pages_journalieres_gardent_leur_jour() {
+        let jour: NaiveDate = "2026-12-28".parse().unwrap();
+        let journal = |contenu: &str| Saisie {
+            titre: "Lundi".into(),
+            contenu: contenu.into(),
+            jour: Some(jour),
+            ..Default::default()
+        };
+        let mut a = Wiki::nouveau();
+        a.base.enregistrer(None, &journal("la leur")).unwrap();
+        let fichier = a.exporter();
+
+        // Deux PC peuvent avoir chacun leur page du même jour : aucune n'est
+        // perdue, et les deux restent dans le journal.
+        let mut b = Wiki::nouveau();
+        let mienne = b.base.enregistrer(None, &journal("la mienne")).unwrap();
+        let (bilan, _) = b.importer(&fichier, Mode::Ajouter);
+        assert_eq!(bilan.renommees, ["Lundi (importée)"]);
+        assert_eq!(b.base.compter().unwrap().journalieres, 2);
+        assert_eq!(b.base.page_du_jour(jour).unwrap(), Some(mienne));
+        let (bilan, _) = b.importer(&fichier, Mode::Ajouter);
+        assert_eq!(bilan, Bilan { identiques: 1, ..Default::default() });
+    }
+
+    #[test]
     fn mauvais_fichiers_refuses() {
         let mut a = Wiki::nouveau();
         for i in 0..200 {
@@ -600,6 +641,7 @@ mod tests {
             "DROP TABLE page_tags",
             "ALTER TABLE pages DROP COLUMN contenu",
             "UPDATE pages SET titre = ' ' WHERE id = 1",
+            "UPDATE pages SET jour = 'hier' WHERE id = 1",
             "PRAGMA user_version = 0",
             "DROP TABLE images; CREATE TABLE images (x)",
         ] {

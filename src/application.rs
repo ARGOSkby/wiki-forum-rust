@@ -1,8 +1,11 @@
 //! Interface de l'application.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, NaiveDate, Utc};
 use eframe::egui::{
     self, Align, Button, CentralPanel, ComboBox, Context, CursorIcon, Frame, Id, Key,
     KeyboardShortcut, Label, Layout, Margin, Modal, Modifiers, Panel, RichText, ScrollArea, Sense,
@@ -12,9 +15,11 @@ use eframe::egui::{
 use crate::{
     apparence::gras,
     base::{
-        Apercu, Base, Etiquette, Filtre, FiltreCategorie, LIMITE_RESULTATS, Page, Resultat, Saisie,
+        Apercu, Base, Etiquette, Filtre, FiltreCategorie, LIMITE_RESULTATS, Nombres, Ordre, Page,
+        Resultat, Saisie,
         echange::{self, Bilan, Import, Mode},
     },
+    calendrier::{self, Choix as ChoixDuJour},
     markdown::Document,
     outils::{self, Outil},
     texte::{nettoyer, plier},
@@ -23,6 +28,7 @@ use crate::{
 const LARGEUR_LECTURE: f32 = 840.0;
 const CONTENU: &str = "contenu";
 const NOUVELLE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
+const PAGE_DU_JOUR: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::J);
 const CHERCHER: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
 const ENREGISTRER: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 
@@ -44,6 +50,8 @@ struct Editeur {
     categorie: String,
     /// Séparés par des virgules.
     tags: String,
+    /// Pour une page journalière.
+    jour: Option<NaiveDate>,
     contenu: String,
     /// Dernière sélection dans le contenu, pour la barre d'outils.
     curseur: Option<CCursorRange>,
@@ -66,6 +74,7 @@ impl Editeur {
             titre: String::new(),
             categorie,
             tags: String::new(),
+            jour: None,
             contenu: String::new(),
             curseur: None,
             barre_flottante: None,
@@ -78,12 +87,23 @@ impl Editeur {
         editeur
     }
 
+    fn du_jour(jour: NaiveDate) -> Self {
+        let mut editeur = Self {
+            titre: calendrier::titre(jour),
+            jour: Some(jour),
+            ..Self::nouveau(String::new())
+        };
+        editeur.origine = editeur.saisie();
+        editeur
+    }
+
     fn modifier(page: &Page) -> Self {
         let mut editeur = Self {
             id: Some(page.id),
             titre: page.titre.clone(),
             categorie: page.categorie.as_ref().map(|c| c.nom.clone()).unwrap_or_default(),
             tags: page.tags.iter().map(|t| t.nom.as_str()).collect::<Vec<_>>().join(", "),
+            jour: page.jour,
             contenu: page.contenu.clone(),
             curseur: None,
             barre_flottante: None,
@@ -102,7 +122,17 @@ impl Editeur {
             contenu: self.contenu.clone(),
             categorie: nettoyer(&self.categorie),
             tags: separer_tags(&self.tags),
+            jour: self.jour,
         }
+    }
+
+    /// Change le jour d'une page journalière. Son titre suit, sauf si
+    /// l'utilisateur en a choisi un autre.
+    fn changer_jour(&mut self, jour: NaiveDate) {
+        if self.jour.is_some_and(|ancien| nettoyer(&self.titre) == calendrier::titre(ancien)) {
+            self.titre = calendrier::titre(jour);
+        }
+        self.jour = Some(jour);
     }
 
     fn est_modifie(&self) -> bool {
@@ -120,6 +150,8 @@ fn separer_tags(tags: &str) -> Vec<String> {
 enum Action {
     Lister(Filtre),
     Ouvrir(i64),
+    /// Ouvrir la page journalière de ce jour, ou la créer.
+    OuvrirJour(NaiveDate),
     Creer,
     Modifier(i64),
     Supprimer(i64),
@@ -153,8 +185,11 @@ pub struct Application {
     resultats: Vec<Apercu>,
     categories: Vec<(Etiquette, u32)>,
     tags: Vec<(Etiquette, u32)>,
-    total: u32,
-    sans_categorie: u32,
+    nombres: Nombres,
+    /// Jours qui ont déjà une page journalière.
+    jours: BTreeSet<NaiveDate>,
+    /// Dernier ordre choisi pour les pages journalières.
+    ordre: Ordre,
     dialogue: Option<Dialogue>,
     erreur: Option<String>,
     fermeture_confirmee: bool,
@@ -171,8 +206,9 @@ impl Application {
             resultats: Vec::new(),
             categories: Vec::new(),
             tags: Vec::new(),
-            total: 0,
-            sans_categorie: 0,
+            nombres: Nombres::default(),
+            jours: BTreeSet::new(),
+            ordre: Ordre::default(),
             dialogue: None,
             erreur: None,
             fermeture_confirmee: false,
@@ -190,7 +226,8 @@ impl Application {
     fn recharger(&mut self) -> Resultat<()> {
         self.categories = self.base.categories()?;
         self.tags = self.base.tags()?;
-        (self.total, self.sans_categorie) = self.base.compter()?;
+        self.nombres = self.base.compter()?;
+        self.jours = self.base.jours()?;
         // Une catégorie ou un tag disparaît avec sa dernière page.
         if let FiltreCategorie::Une(id) = self.filtre.categorie
             && !self.categories.iter().any(|(c, _)| c.id == id)
@@ -198,6 +235,7 @@ impl Application {
             self.filtre.categorie = FiltreCategorie::Toutes;
         }
         self.filtre.tags.retain(|id| self.tags.iter().any(|(t, _)| t.id == *id));
+        self.ordre = self.filtre.journal.unwrap_or(self.ordre);
         self.resultats = self.base.rechercher(&self.filtre)?;
         Ok(())
     }
@@ -233,6 +271,17 @@ impl Application {
                 self.actualiser();
             }
             Action::Ouvrir(id) => self.ouvrir(id),
+            Action::OuvrirJour(jour) => {
+                let page = self.base.page_du_jour(jour);
+                match self.retenir_erreur(page) {
+                    Some(Some(id)) => self.ouvrir(id),
+                    Some(None) => {
+                        self.editer(Editeur::du_jour(jour), ctx);
+                        ctx.memory_mut(|m| m.request_focus(Id::unique(CONTENU)));
+                    }
+                    None => {}
+                }
+            }
             Action::Creer => {
                 // Reprend la catégorie que l'utilisateur est en train de consulter.
                 let categorie = match self.filtre.categorie {
@@ -351,7 +400,7 @@ impl Application {
             // Pendant l'édition, la recherche passe par la confirmation : le
             // texte tapé n'est retenu que si l'éditeur n'a rien à perdre.
             let mut texte = self.filtre.texte.clone();
-            let largeur = (ui.available_width() - 332.0).clamp(160.0, 520.0);
+            let largeur = (ui.available_width() - 456.0).clamp(160.0, 520.0);
             let champ = ui.add(
                 TextEdit::singleline(&mut texte)
                     .id(Id::unique("recherche"))
@@ -376,6 +425,12 @@ impl Application {
                 if bouton.clicked() || ui.input_mut(|i| i.consume_shortcut(&NOUVELLE)) {
                     actions.push(Action::Creer);
                 }
+                let bouton = ui
+                    .button("Page du jour")
+                    .on_hover_text("Ouvrir ou créer la page d'aujourd'hui (Ctrl+J)");
+                if bouton.clicked() || ui.input_mut(|i| i.consume_shortcut(&PAGE_DU_JOUR)) {
+                    actions.push(Action::OuvrirJour(calendrier::aujourdhui()));
+                }
                 if ui.button("Paramètres").clicked() {
                     self.dialogue = Some(Dialogue::Parametres);
                 }
@@ -387,20 +442,38 @@ impl Application {
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             // Hors de la liste, rien n'est surligné : un clic y ramène.
             let dans_la_liste = matches!(self.vue, Vue::Liste);
+            let journal = self.filtre.journal.is_some();
 
+            titre_de_section(ui, "Journal");
+            let choisie = dans_la_liste && journal;
+            let nombre = self.nombres.journalieres;
+            if ligne_laterale(ui, "Pages journalières", nombre, choisie).clicked() {
+                actions.push(Action::Lister(Filtre {
+                    categorie: FiltreCategorie::Toutes,
+                    journal: Some(self.ordre),
+                    ..self.filtre.clone()
+                }));
+            }
+
+            ui.add_space(18.0);
             titre_de_section(ui, "Catégories");
             let mut ligne = |ui: &mut Ui, nom: &str, nombre: u32, categorie| {
-                let choisie = dans_la_liste && self.filtre.categorie == categorie;
-                if ligne_categorie(ui, nom, nombre, choisie).clicked() {
-                    actions.push(Action::Lister(Filtre { categorie, ..self.filtre.clone() }));
+                let choisie = dans_la_liste && !journal && self.filtre.categorie == categorie;
+                if ligne_laterale(ui, nom, nombre, choisie).clicked() {
+                    actions.push(Action::Lister(Filtre {
+                        categorie,
+                        journal: None,
+                        ..self.filtre.clone()
+                    }));
                 }
             };
-            ligne(ui, "Toutes les pages", self.total, FiltreCategorie::Toutes);
+            ligne(ui, "Toutes les pages", self.nombres.total, FiltreCategorie::Toutes);
             for (categorie, nombre) in &self.categories {
                 ligne(ui, &categorie.nom, *nombre, FiltreCategorie::Une(categorie.id));
             }
-            if self.sans_categorie > 0 && !self.categories.is_empty() {
-                ligne(ui, "Sans catégorie", self.sans_categorie, FiltreCategorie::Sans);
+            let sans = self.nombres.sans_categorie;
+            if sans > 0 && !self.categories.is_empty() {
+                ligne(ui, "Sans catégorie", sans, FiltreCategorie::Sans);
             }
 
             if self.tags.is_empty() {
@@ -430,7 +503,20 @@ impl Application {
     fn liste(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             colonne(ui, |ui| {
-                if self.total == 0 {
+                if self.filtre.journal.is_some() && self.nombres.journalieres == 0 {
+                    ui.add_space(60.0);
+                    ui.vertical_centered(|ui| {
+                        ui.heading("Aucune page journalière");
+                        ui.label("Créez une page par jour, puis retrouvez-les ici par date.");
+                        ui.add_space(10.0);
+                        if ui.add(bouton_principal(ui, "Créer la page du jour")).clicked() {
+                            actions.push(Action::OuvrirJour(calendrier::aujourdhui()));
+                        }
+                        actions.extend(self.choisir_un_jour(ui));
+                    });
+                    return;
+                }
+                if self.nombres.total == 0 {
                     ui.add_space(60.0);
                     ui.vertical_centered(|ui| {
                         ui.heading("Votre wiki est vide");
@@ -446,6 +532,18 @@ impl Application {
                     return;
                 }
 
+                if let Some(ordre) = self.filtre.journal {
+                    ui.horizontal(|ui| {
+                        if let Some(ordre) = choisir_ordre(ui, ordre) {
+                            actions.push(Action::Lister(Filtre {
+                                journal: Some(ordre),
+                                ..self.filtre.clone()
+                            }));
+                        }
+                        actions.extend(self.choisir_un_jour(ui));
+                    });
+                    ui.add_space(4.0);
+                }
                 let filtre_actif = self.filtre != Filtre::default();
                 ui.horizontal(|ui| {
                     let nombre = match self.resultats.len() {
@@ -466,6 +564,12 @@ impl Application {
                 }
             });
         });
+    }
+
+    /// Bouton pour ouvrir ou créer la page d'un autre jour.
+    fn choisir_un_jour(&self, ui: &mut Ui) -> Option<Action> {
+        let (_, jour) = calendrier::bouton(ui, "Choisir un jour…", ChoixDuJour::Tous, &self.jours);
+        jour.map(Action::OuvrirJour)
     }
 
     fn lecture(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -489,6 +593,16 @@ impl Application {
                 ui.add_space(12.0);
                 ui.label(RichText::new(&page.titre).heading().strong());
                 ui.horizontal_wrapped(|ui| {
+                    if let Some(jour) = page.jour {
+                        let texte = format!("Page journalière du {}", jour.format("%d/%m/%Y"));
+                        if ui.link(texte).clicked() {
+                            actions.push(Action::Lister(Filtre {
+                                journal: Some(self.ordre),
+                                ..Default::default()
+                            }));
+                        }
+                        ui.label(RichText::new("·").weak());
+                    }
                     if let Some(categorie) = &page.categorie {
                         if ui.link(&categorie.nom).clicked() {
                             actions.push(Action::Lister(Filtre {
@@ -540,7 +654,11 @@ impl Application {
         let mut enregistrer = ui.input_mut(|i| i.consume_shortcut(&ENREGISTRER));
 
         ui.horizontal(|ui| {
-            let titre = if editeur.id.is_some() { "Modifier la page" } else { "Nouvelle page" };
+            let titre = match (editeur.id, editeur.jour) {
+                (Some(_), _) => "Modifier la page",
+                (None, Some(_)) => "Nouvelle page journalière",
+                (None, None) => "Nouvelle page",
+            };
             ui.label(RichText::new(titre).family(gras()).size(18.0).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 enregistrer |=
@@ -559,6 +677,17 @@ impl Application {
         champ(ui, "Titre", |ui| {
             ui.add(saisie(&mut editeur.titre).id(Id::unique("titre")).desired_width(f32::INFINITY))
         });
+        if let Some(jour) = editeur.jour {
+            champ(ui, "Date", |ui| {
+                let texte = calendrier::en_lettres(jour);
+                let (bouton, choisi) =
+                    calendrier::bouton(ui, &texte, ChoixDuJour::Libres(jour), &self.jours);
+                if let Some(jour) = choisi {
+                    editeur.changer_jour(jour);
+                }
+                bouton.on_hover_text("Changer la date")
+            });
+        }
         champ(ui, "Catégorie", |ui| {
             let reponse = ui.add(
                 saisie(&mut editeur.categorie)
@@ -794,7 +923,7 @@ impl Application {
                     ui.label(format!("Le fichier contient {contenu}."));
                     ui.add_space(8.0);
                     // Dans un wiki vide, il n'y a rien à remplacer.
-                    let vide = self.total == 0;
+                    let vide = self.nombres.total == 0;
                     if !vide {
                         ui.label(RichText::new("Ajouter à mon wiki").family(gras()));
                     }
@@ -804,7 +933,7 @@ impl Application {
                     if !vide {
                         ui.add_space(8.0);
                         ui.label(RichText::new("Tout remplacer").family(gras()));
-                        ui.label(match self.total {
+                        ui.label(match self.nombres.total {
                             1 => "Votre page sera supprimée, puis remplacée par celles du \
                                   fichier."
                                 .to_owned(),
@@ -1047,7 +1176,7 @@ fn titre_de_section(ui: &mut Ui, texte: &str) {
     ui.add_space(2.0);
 }
 
-fn ligne_categorie(ui: &mut Ui, nom: &str, nombre: u32, choisie: bool) -> egui::Response {
+fn ligne_laterale(ui: &mut Ui, nom: &str, nombre: u32, choisie: bool) -> egui::Response {
     let bouton = Button::selectable(choisie, nom)
         .right_text(RichText::new(nombre.to_string()).weak())
         .truncate()
@@ -1099,6 +1228,21 @@ fn colonne(ui: &mut Ui, contenu: impl FnOnce(&mut Ui)) {
     });
 }
 
+/// Menu pour trier les pages journalières. Renvoie l'ordre choisi s'il change.
+fn choisir_ordre(ui: &mut Ui, actuel: Ordre) -> Option<Ordre> {
+    let nom = |ordre| match ordre {
+        Ordre::RecentesDAbord => "Plus récentes d'abord",
+        Ordre::AnciennesDAbord => "Plus anciennes d'abord",
+    };
+    let mut ordre = actuel;
+    ComboBox::from_id_salt("ordre").selected_text(nom(actuel)).width(200.0).show_ui(ui, |ui| {
+        for choix in [Ordre::RecentesDAbord, Ordre::AnciennesDAbord] {
+            ui.selectable_value(&mut ordre, choix, nom(choix));
+        }
+    });
+    (ordre != actuel).then_some(ordre)
+}
+
 /// Une page dans la liste ; toute la carte est cliquable.
 fn carte(ui: &mut Ui, apercu: &Apercu, actions: &mut Vec<Action>) {
     let reponse = ui
@@ -1122,12 +1266,24 @@ fn carte(ui: &mut Ui, apercu: &Apercu, actions: &mut Vec<Action>) {
                         ui.label(&apercu.extrait);
                     }
                     let mut details = Vec::new();
+                    // Le titre donne déjà la date, sauf s'il a été changé.
+                    details.extend(
+                        apercu
+                            .jour
+                            .filter(|jour| calendrier::titre(*jour) != apercu.titre)
+                            .map(calendrier::en_lettres),
+                    );
                     details.extend(apercu.categorie.as_ref().map(|c| c.nom.clone()));
                     if !apercu.tags.is_empty() {
                         let noms: Vec<&str> = apercu.tags.iter().map(|t| t.nom.as_str()).collect();
                         details.push(noms.join(", "));
                     }
-                    details.push(date_locale(apercu.modifie_le));
+                    let modifiee = date_locale(apercu.modifie_le);
+                    details.push(match apercu.jour {
+                        // À ne pas confondre avec la date de la page.
+                        Some(_) => format!("modifiée le {modifiee}"),
+                        None => modifiee,
+                    });
                     ui.label(RichText::new(details.join("  ·  ")).weak().size(13.0));
                 });
         })
@@ -1146,6 +1302,21 @@ fn date_locale(date: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn le_titre_suit_la_date() {
+        let jour = |texte: &str| texte.parse::<NaiveDate>().unwrap();
+        let mut editeur = Editeur::du_jour(jour("2026-12-28"));
+        assert_eq!(editeur.titre, "Lundi 28 décembre 2026");
+        assert!(!editeur.est_modifie());
+        editeur.changer_jour(jour("2026-12-27"));
+        assert_eq!(editeur.titre, "Dimanche 27 décembre 2026");
+        assert!(editeur.est_modifie());
+
+        editeur.titre = "Réveillon".into();
+        editeur.changer_jour(jour("2026-12-24"));
+        assert_eq!((editeur.titre.as_str(), editeur.jour), ("Réveillon", Some(jour("2026-12-24"))));
+    }
 
     #[test]
     fn description_d_un_import() {
