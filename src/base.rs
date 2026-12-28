@@ -92,11 +92,15 @@ pub enum Erreur {
     TitreDejaPris(String),
     NomTropLong(String),
     PageIntrouvable,
+    /// La page a changé depuis que l'éditeur l'a lue.
+    PageModifiee,
     VersionTropRecente,
     /// Le fichier à importer n'est pas une base du wiki, ou il est abîmé.
     FichierInvalide,
     /// L'export écraserait la base en cours d'utilisation.
     FichierDuWiki,
+    /// Impossible de savoir quel dossier avait été choisi pour la base de ce PC.
+    EmplacementIllisible(PathBuf),
     /// Le dossier choisi pour la base de ce PC ne la contient plus.
     WikiIntrouvable(PathBuf),
     /// Le wiki serait copié dans son propre dossier.
@@ -132,6 +136,9 @@ impl fmt::Display for Erreur {
                 write!(f, "« {debut}… » est trop long ({LONGUEUR_MAX_NOM} caractères au maximum).")
             }
             Self::PageIntrouvable => write!(f, "Cette page n'existe plus."),
+            Self::PageModifiee => {
+                write!(f, "Cette page a été modifiée ailleurs depuis que vous l'avez ouverte.")
+            }
             Self::VersionTropRecente => {
                 write!(f, "Cette base a été créée par une version plus récente de l'application.")
             }
@@ -143,6 +150,15 @@ impl fmt::Display for Erreur {
                     f,
                     "Ce fichier est la base que l'application garde sur ce PC. Choisissez-en un \
                      autre."
+                )
+            }
+            Self::EmplacementIllisible(fichier) => {
+                write!(
+                    f,
+                    "L'application ne sait plus dans quel dossier se trouve votre wiki, car {} est \
+                     abîmé. Vos pages n'ont pas été modifiées. Si vous n'avez jamais changé de \
+                     dossier, utilisez le dossier habituel. Sinon, choisissez celui de votre wiki.",
+                    fichier.display()
                 )
             }
             Self::WikiIntrouvable(dossier) => {
@@ -236,7 +252,7 @@ pub struct Page {
 }
 
 impl Page {
-    fn saisie(&self) -> Saisie {
+    pub fn saisie(&self) -> Saisie {
         Saisie {
             titre: self.titre.clone(),
             contenu: self.contenu.clone(),
@@ -351,6 +367,17 @@ impl Base {
     /// L'ancien état d'une page modifiée rejoint son historique. Si elle change
     /// de titre, les liens qui y mènent suivent, dans toutes les pages.
     pub fn enregistrer(&mut self, id: Option<i64>, saisie: &Saisie) -> Resultat<i64> {
+        self.enregistrer_depuis(id, saisie, None)
+    }
+
+    /// Comme [`Self::enregistrer`], mais échoue si la page ne correspond plus à
+    /// `lue` : une autre fenêtre ou un autre PC l'a modifiée entre-temps.
+    pub fn enregistrer_depuis(
+        &mut self,
+        id: Option<i64>,
+        saisie: &Saisie,
+        lue: Option<&Saisie>,
+    ) -> Resultat<i64> {
         let (titre, cle) = titre_et_cle(&saisie.titre)?;
         let moteur = &self.moteur;
         moteur.transaction_si(|| {
@@ -364,6 +391,13 @@ impl Base {
 
             let maintenant = Utc::now().timestamp();
             let ancienne = id.map(|id| lire_page(moteur, id)).transpose()?;
+            if let (Some(ancienne), Some(lue)) = (&ancienne, lue) {
+                let actuelle = ancienne.saisie();
+                // Déjà enregistrée, si seule la réponse du serveur s'est perdue.
+                if actuelle != *lue && actuelle != *saisie {
+                    return Err(Erreur::PageModifiee);
+                }
+            }
             let mut contenu = saisie.contenu.clone();
             if let Some(ancienne) = &ancienne {
                 let ancienne_cle = plier(&ancienne.titre);
@@ -855,6 +889,28 @@ fn creer_version_1(chemin: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modification_faite_ailleurs() {
+        let mut b = base();
+        let avant = saisie("A", "avant", "Cat", &["x"]);
+        let id = b.enregistrer(None, &avant).unwrap();
+        let lue = b.lire(id).unwrap().saisie();
+        let (la_leur, la_mienne) =
+            (saisie("A", "la leur", "Cat", &["x"]), saisie("A", "la mienne", "Cat", &["x"]));
+        b.enregistrer_depuis(Some(id), &la_leur, Some(&lue)).unwrap();
+        let resultat = b.enregistrer_depuis(Some(id), &la_mienne, Some(&lue));
+        assert!(matches!(resultat, Err(Erreur::PageModifiee)));
+        assert_eq!(b.lire(id).unwrap().contenu, "la leur");
+        // Réessayer un enregistrement qui avait réussi ne pose pas de problème.
+        b.enregistrer_depuis(Some(id), &la_leur, Some(&lue)).unwrap();
+
+        // Remplacer quand même garde l'autre version dans l'historique.
+        b.enregistrer_depuis(Some(id), &la_mienne, None).unwrap();
+        let contenus: Vec<_> =
+            b.versions(id).unwrap().into_iter().map(|v| v.saisie.contenu).collect();
+        assert_eq!(contenus, ["la leur", "avant"]);
+    }
 
     /// Une base vide, en ligne si un serveur est prévu pour les tests.
     fn base() -> Base {

@@ -47,7 +47,8 @@ choisir une ou plusieurs images PNG, JPEG, GIF ou WebP, de 8192 pixels de côté
 maximum. Elles sont copiées dans `images`, puis affichées après la ligne
 du curseur : l'original peut ensuite être déplacé ou supprimé. Dans le texte, une
 image s'écrit `![Mon chat](chat.png)`. La retirer d'une page ne supprime pas sa
-copie dans `images`.
+copie dans `images`. Une image importée, trop grande pour la carte graphique du
+PC, est remplacée par un message.
 
 ## Liens entre pages
 
@@ -85,6 +86,10 @@ affiche ces anciennes versions. « Restaurer cette version » remet la page dans
 cet état ; la version remplacée rejoint l'historique, on peut donc revenir en
 arrière.
 
+Si une autre fenêtre ou un autre PC a modifié la page pendant qu'on l'écrivait,
+l'application le dit avant d'enregistrer. On peut alors remplacer l'autre version,
+qui reste dans l'historique, ou abandonner la sienne.
+
 Aucune version n'est supprimée automatiquement. L'historique disparaît quand on
 supprime la page, et suit les pages dans les exports et les imports. Il ne garde
 pas les images, seulement le texte.
@@ -111,7 +116,8 @@ l'ouvrir, ou de le remplacer après l'avoir sauvegardé.
 
 Les réglages restent dans le dossier par défaut. Si le dossier choisi n'est plus
 là, par exemple sur une clé USB débranchée, l'application le dit et ne crée pas de
-wiki vide à sa place.
+wiki vide à sa place. Si `emplacement.json` est abîmé, elle demande où se trouve
+le wiki.
 
 Jusqu'à la version 0.7, le wiki se trouvait dans un dossier `donnees` à côté de
 l'exécutable. Au premier lancement, la version 0.8 le copie dans le nouveau
@@ -128,7 +134,9 @@ autre PC. À l'import, deux choix :
 
 - **Ajouter à mon wiki** garde toutes les pages actuelles. Une page identique
   n'est pas ajoutée deux fois. Si deux pages ont le même titre mais un contenu
-  différent, celle du fichier est ajoutée sous le nom « Titre (importée) ».
+  différent, celle du fichier est ajoutée sous le nom « Titre (importée) ». Une
+  image dont le nom est déjà pris est renommée de la même façon. Les liens et les
+  images des pages importées suivent ces nouveaux noms.
 - **Tout remplacer** ne garde que les pages du fichier. Les images absentes du
   fichier restent dans `images`.
 
@@ -166,8 +174,7 @@ L'export et l'import portent sur le wiki affiché.
   toute seule. Si la connexion se coupe pendant l'édition, la page reste ouverte
   avec son texte.
 - **Plusieurs PC.** Ils peuvent utiliser la même base en même temps. Si deux PC
-  modifient la même page, la dernière version enregistrée s'affiche, et l'autre
-  se trouve dans l'historique.
+  modifient la même page, le second en est averti avant d'enregistrer.
 - **Images.** Elles sont enregistrées dans la base en ligne. Chaque PC en garde
   une copie dans `images-en-ligne`, téléchargée à l'affichage. La taille
   maximale d'une image dépend du réglage `max_allowed_packet` du serveur.

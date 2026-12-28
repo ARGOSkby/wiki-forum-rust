@@ -4,6 +4,7 @@
 //! `images`. Un `wiki.db` copié à la main s'importe donc aussi, sans images.
 
 use std::{
+    borrow::Cow,
     collections::HashSet,
     fs::{self, File},
     io::Write,
@@ -42,6 +43,8 @@ pub struct Bilan {
     pub renommees: Vec<String>,
     /// Noms donnés aux images dont le nom était déjà pris par une autre.
     pub images_renommees: Vec<String>,
+    /// Titres des pages importées où le nom d'une image reste à corriger.
+    pub pages_a_corriger: Vec<String>,
     /// Images dont le nom ou le format n'est pas accepté.
     pub images_ignorees: usize,
 }
@@ -72,7 +75,8 @@ pub fn exporter(base: &Base, images: &Path, destination: &Path) -> Resultat<(u32
             let pages = base.moteur.transaction(|| lire_pages_et_versions(&base.moteur, true))?;
             let copies = pages.iter().map(|(page, versions)| {
                 let (titre, cle) = titre_et_cle(&page.titre)?;
-                Ok(Copie { titre, cle, page, versions })
+                let contenu = Cow::Borrowed(&*page.contenu);
+                Ok(Copie { titre, cle, contenu, page, versions: Cow::Borrowed(versions) })
             });
             inserer_pages(&copie, &copies.collect::<Resultat<Vec<_>>>()?)?;
         }
@@ -128,7 +132,7 @@ impl Import {
             erreur => erreur,
         })?;
 
-        let ajout = prevoir(&lire_pages(&base.moteur)?, &pages)?.0;
+        let ajout = prevoir(&lire_pages(&base.moteur)?, &pages)?.bilan;
 
         let nom = fichier.file_name().unwrap_or_default().to_string_lossy().into_owned();
         Ok(Self { source, pages, nom, images, ajout })
@@ -170,23 +174,31 @@ impl Import {
                     Vec::new()
                 }
             };
-            let (mut bilan, copies) = prevoir(&existantes, &self.pages)?;
+            let Prevision { mut bilan, mut copies, titres } = prevoir(&existantes, &self.pages)?;
+            let images = self.copier_images(base, images, mode, &mut bilan)?;
+            for copie in &mut copies {
+                if copie.suivre_les_noms(&titres, &images) {
+                    bilan.pages_a_corriger.push(copie.titre.clone());
+                }
+            }
             inserer_pages(moteur, &copies)?;
-            self.copier_images(base, images, mode, &mut bilan)?;
             Ok(bilan)
         })
     }
 
     /// Les images du wiki absentes du fichier sont gardées dans tous les cas.
+    /// Renvoie le nouveau nom de celles qui en ont changé, d'après l'ancien en
+    /// minuscules, car Windows ignore la casse des fichiers.
     fn copier_images(
         &self,
         base: &Base,
         images: &Path,
         mode: Mode,
         bilan: &mut Bilan,
-    ) -> Resultat<()> {
+    ) -> Resultat<HashMap<String, String>> {
+        let mut renommees = HashMap::new();
         if self.images == 0 {
-            return Ok(());
+            return Ok(renommees);
         }
         let noms: Vec<String> = self.source.colonne("SELECT nom FROM images ORDER BY nom")?;
         for nom in noms {
@@ -202,19 +214,22 @@ impl Import {
             for essai in 0.. {
                 let candidat = nom_de_copie(&nom, essai);
                 let existante = base.meme_image(images, &candidat, &contenu)?;
-                if existante == Some(true) {
-                    break;
+                if existante == Some(false) && mode == Mode::Ajouter {
+                    continue;
                 }
-                if existante.is_none() || mode == Mode::Remplacer {
+                if existante != Some(true) {
                     base.ecrire_image(images, &candidat, &contenu)?;
                     if essai > 0 {
-                        bilan.images_renommees.push(candidat);
+                        bilan.images_renommees.push(candidat.clone());
                     }
-                    break;
                 }
+                if essai > 0 {
+                    renommees.insert(nom.to_lowercase(), candidat);
+                }
+                break;
             }
         }
-        Ok(())
+        Ok(renommees)
     }
 }
 
@@ -337,29 +352,68 @@ fn est_un_defaut_du_fichier(erreur: &rusqlite::Error) -> bool {
 struct Copie<'a> {
     titre: String,
     cle: String,
+    /// Celui de la page, où les noms qui ont changé sont corrigés.
+    contenu: Cow<'a, str>,
     page: &'a Page,
-    versions: &'a [Version],
+    versions: Cow<'a, [Version]>,
+}
+
+impl Copie<'_> {
+    /// Corrige les liens et les images de la page et de son historique. Renvoie
+    /// vrai s'il reste une image à corriger à la main dans la page.
+    fn suivre_les_noms(
+        &mut self,
+        titres: &HashMap<String, String>,
+        images: &HashMap<String, String>,
+    ) -> bool {
+        if titres.is_empty() && images.is_empty() {
+            return false;
+        }
+        let corriger = |contenu: &str| {
+            let liens = markdown::corriger_liens(contenu, |cle| titres.get(cle).map(|t| &**t));
+            let contenu = liens.as_deref().unwrap_or(contenu);
+            markdown::corriger_images(contenu, |nom| images.get(&nom.to_lowercase()).cloned())
+        };
+        let (contenu, reste) = corriger(&self.contenu);
+        self.contenu = Cow::Owned(contenu);
+        if !self.versions.is_empty() {
+            for version in self.versions.to_mut() {
+                version.saisie.contenu = corriger(&version.saisie.contenu).0;
+            }
+        }
+        reste
+    }
+}
+
+/// Ce que ferait un import.
+struct Prevision<'a> {
+    bilan: Bilan,
+    copies: Vec<Copie<'a>>,
+    /// Titre dans le wiki des pages qui en changent, d'après leur clé d'origine.
+    titres: HashMap<String, String>,
 }
 
 /// Décide quelles pages ajouter, et sous quels titres, sans jamais toucher à
 /// celles qui existent.
-fn prevoir<'a>(
-    existantes: &'a [Page],
-    pages: &'a [PageEtVersions],
-) -> Resultat<(Bilan, Vec<Copie<'a>>)> {
+fn prevoir<'a>(existantes: &'a [Page], pages: &'a [PageEtVersions]) -> Resultat<Prevision<'a>> {
     let mut bilan = Bilan::default();
     let mut copies = Vec::new();
+    let mut titres = HashMap::new();
     let mut occupees: HashMap<String, &Page> =
         existantes.iter().map(|page| (texte::cle(&page.titre), page)).collect();
     'pages: for (page, versions) in pages {
         for essai in 0.. {
             let (titre, cle) = titre_et_cle(&titre_de_copie(&page.titre, essai))?;
-            if let Some(homonyme) = occupees.get(&cle) {
-                if meme_contenu(homonyme, page) {
-                    bilan.identiques += 1;
-                    continue 'pages;
-                }
+            let homonyme = occupees.get(&cle);
+            if homonyme.is_some_and(|homonyme| !meme_contenu(homonyme, page)) {
                 continue;
+            }
+            if essai > 0 {
+                titres.insert(texte::cle(&page.titre), titre.clone());
+            }
+            if homonyme.is_some() {
+                bilan.identiques += 1;
+                continue 'pages;
             }
             if essai == 0 {
                 bilan.nouvelles += 1;
@@ -367,11 +421,12 @@ fn prevoir<'a>(
                 bilan.renommees.push(titre.clone());
             }
             occupees.insert(cle.clone(), page);
-            copies.push(Copie { titre, cle, page, versions });
+            let contenu = Cow::Borrowed(&*page.contenu);
+            copies.push(Copie { titre, cle, contenu, page, versions: Cow::Borrowed(versions) });
             continue 'pages;
         }
     }
-    Ok((bilan, copies))
+    Ok(Prevision { bilan, copies, titres })
 }
 
 /// Insère les pages, avec leurs étiquettes et leur historique, en peu de
@@ -381,13 +436,13 @@ fn inserer_pages(moteur: &Moteur, copies: &[Copie]) -> Resultat<()> {
     let categories = creer_etiquettes(moteur, "categories", pages().flat_map(|p| &p.categorie))?;
     let tags = creer_etiquettes(moteur, "tags", pages().flat_map(|p| &p.tags))?;
 
-    let lignes = copies.iter().map(|Copie { titre, cle, page, .. }| {
+    let lignes = copies.iter().map(|Copie { titre, cle, contenu, page, .. }| {
         let categorie = page.categorie.as_ref().and_then(|c| categories.get(&texte::cle(&c.nom)));
         valeurs![
             titre,
             cle,
-            &page.contenu,
-            plier(&page.contenu),
+            &**contenu,
+            plier(contenu),
             categorie.copied(),
             page.jour,
             page.cree_le.timestamp(),
@@ -441,7 +496,36 @@ fn creer_etiquettes<'a>(
 fn meme_contenu(a: &Page, b: &Page) -> bool {
     let categorie = |page: &Page| page.categorie.as_ref().map(|c| plier(&c.nom));
     let tags = |page: &Page| page.tags.iter().map(|t| plier(&t.nom)).collect::<HashSet<_>>();
-    a.contenu == b.contenu && a.jour == b.jour && categorie(a) == categorie(b) && tags(a) == tags(b)
+    a.jour == b.jour
+        && categorie(a) == categorie(b)
+        && tags(a) == tags(b)
+        && meme_texte(&a.contenu, &b.contenu)
+}
+
+/// Vrai si seuls diffèrent les noms qu'un import a corrigés dans l'un des deux :
+/// importer deux fois le même fichier doit retrouver les mêmes pages.
+fn meme_texte(a: &str, b: &str) -> bool {
+    let corrige = |texte: &str| texte.contains("(importée");
+    let comparable = |texte| markdown::forme_comparable(texte, sans_suffixe);
+    a == b || ((corrige(a) || corrige(b)) && comparable(a) == comparable(b))
+}
+
+/// Nom d'origine d'une page, d'après sa clé, ou d'une image renommée par
+/// [`suffixe_de_copie`].
+fn sans_suffixe(nom: &str) -> String {
+    let (base, extension) = match nom.rfind(").") {
+        Some(fin) => nom.split_at(fin + 1),
+        None => (nom, ""),
+    };
+    let origine = base.strip_suffix(')').and_then(|debut| {
+        let (origine, suffixe) = debut.rsplit_once(" (")?;
+        let numero =
+            suffixe.strip_prefix("importée").or_else(|| suffixe.strip_prefix("importee"))?;
+        let valide = numero.is_empty()
+            || numero.strip_prefix(' ').is_some_and(|n| n.bytes().all(|c| c.is_ascii_digit()));
+        valide.then_some(origine)
+    });
+    format!("{}{extension}", origine.unwrap_or(base))
 }
 
 fn suffixe_de_copie(essai: usize) -> String {
@@ -515,6 +599,8 @@ pub fn ecrire(chemin: &Path, contenu: &[u8]) -> Resultat<()> {
     fs::create_dir_all(dossier).map_err(sur(dossier))?;
     let mut provisoire = NamedTempFile::new_in(dossier).map_err(sur(dossier))?;
     provisoire.write_all(contenu).map_err(sur(chemin))?;
+    // Sinon, une coupure de courant peut laisser un fichier vide à sa place.
+    provisoire.as_file().sync_all().map_err(sur(chemin))?;
     provisoire.persist(chemin).map_err(|e| Erreur::Fichier(chemin.into(), e.error))?;
     Ok(())
 }
@@ -564,6 +650,10 @@ mod tests {
                 jour: None,
             };
             self.base.enregistrer(None, &saisie).unwrap()
+        }
+
+        fn saisie(&self, id: i64) -> Saisie {
+            self.base.lire(id).unwrap().saisie()
         }
 
         fn image(&self, nom: &str, contenu: &str) {
@@ -691,6 +781,47 @@ mod tests {
         let (bilan, _) = b.importer(&fichier, Mode::Ajouter);
         assert_eq!(bilan, Bilan { identiques: 3, ..Default::default() });
         assert_eq!(b.pages(), pages);
+    }
+
+    #[test]
+    fn les_pages_importees_suivent_leurs_noms() {
+        let mut a = Wiki::nouveau();
+        let id = a.page("Été", "![](CHAT.png) [[ete|x]] [[Voisine]]", "", &[]);
+        let saisie = Saisie { contenu: "fin [[Été]] ![](chat.png)".into(), ..a.saisie(id) };
+        a.base.enregistrer(Some(id), &saisie).unwrap();
+        a.page("Voisine", "[[ÉTÉ]] ![](<chat.png>) ![](chien.png)", "", &[]);
+        a.page("Note", "![x][n]\n\n[n]: chat.png", "", &[]);
+        a.image("chat.png", "leur chat");
+        a.image("chien.png", "chien");
+        let fichier = a.exporter();
+
+        let mut b = Wiki::nouveau();
+        b.page("Été", "la mienne [[Été]] ![](chat.png)", "", &[]);
+        b.image("chat.png", "mon chat");
+        let (bilan, _) = b.importer(&fichier, Mode::Ajouter);
+        assert_eq!(bilan.pages_a_corriger, ["Note"]);
+        let pages = [
+            "Note|![x][n]\n\n[n]: chat.png||",
+            "Voisine|[[Été (importée)]] ![](<chat%20(importée).png>) ![](chien.png)||",
+            "Été (importée)|fin [[Été (importée)]] ![](chat%20(importée).png)||",
+            "Été|la mienne [[Été]] ![](chat.png)||",
+        ];
+        assert_eq!(b.pages(), pages);
+        let importee = b.base.page_titree("Été (importée)").unwrap().unwrap();
+        assert_eq!(
+            b.base.versions(importee).unwrap()[0].saisie.contenu,
+            "![](chat%20(importée).png) [[Été (importée)|x]] [[Voisine]]"
+        );
+        assert_eq!(b.base.renvois(&b.base.lire(importee).unwrap()).unwrap().len(), 1);
+
+        // Le même fichier ne contient plus rien de nouveau.
+        let (bilan, _) = b.importer(&fichier, Mode::Ajouter);
+        assert_eq!(bilan, Bilan { identiques: 3, ..Default::default() });
+        // Une page ajoutée depuis suit aussi les noms déjà donnés.
+        a.page("Zoo", "[[Été]] ![](chat.png)", "", &[]);
+        b.importer(&a.exporter(), Mode::Ajouter);
+        assert_eq!(b.pages()[2], "Zoo|[[Été (importée)]] ![](chat%20(importée).png)||");
+        assert_eq!(b.pages().len(), 5);
     }
 
     #[test]
@@ -913,5 +1044,15 @@ mod tests {
         assert_eq!(long.chars().count(), 200);
         assert!(long.ends_with("é (importée 12)"));
         assert_eq!(nom_de_copie("a.b/c.png", 1), "a.b/c (importée).png");
+        for nom in ["a", "a (b)", "a.b/c.png", "a (b).png", "a (importée x)"] {
+            assert_eq!(sans_suffixe(nom), nom);
+        }
+        for (nom, origine) in [
+            ("a (importee)", "a"),
+            ("a (importee) (importee 12)", "a (importee)"),
+            ("a.b/c (importée 2).png", "a.b/c.png"),
+        ] {
+            assert_eq!(sans_suffixe(nom), origine);
+        }
     }
 }

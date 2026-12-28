@@ -41,6 +41,9 @@ const LARGEUR_ETIQUETTE: f32 = 104.0;
 const CONTENU: &str = "contenu";
 /// Une opération plus courte se fait sans afficher de message d'attente.
 const ATTENTE_DISCRETE: Duration = Duration::from_millis(150);
+/// Pour une opération qui laisse l'interface utilisable, comme une recherche :
+/// évite seulement d'afficher un instant les anciens résultats.
+const ATTENTE_EN_FOND: Duration = Duration::from_millis(20);
 const NOUVELLE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
 const PAGE_DU_JOUR: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::J);
 const CHERCHER: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
@@ -62,6 +65,58 @@ struct Lecture {
     document: Document,
     /// Id et titre des pages qui contiennent un lien vers celle-ci.
     renvois: Vec<(i64, String)>,
+}
+
+impl Lecture {
+    fn lire(base: &Base, id: i64) -> Resultat<Self> {
+        let page = base.lire(id)?;
+        let renvois = base.renvois(&page)?;
+        let document = Document::analyser(&page.contenu);
+        Ok(Self { page, document, renvois })
+    }
+}
+
+/// Ce que montrent la liste des pages et le panneau de gauche.
+struct Listes {
+    /// Celui demandé, sans la catégorie ni les tags qui n'existent plus.
+    filtre: Filtre,
+    resultats: Vec<Apercu>,
+    categories: Vec<(Etiquette, u32)>,
+    tags: Vec<(Etiquette, u32)>,
+    nombres: Nombres,
+    jours: BTreeSet<NaiveDate>,
+    titres: HashSet<String>,
+}
+
+impl Listes {
+    fn lire(base: &Base, mut filtre: Filtre) -> Resultat<Self> {
+        let categories = base.categories()?;
+        let tags = base.tags()?;
+        // Une catégorie ou un tag disparaît avec sa dernière page.
+        if let FiltreCategorie::Une(id) = filtre.categorie
+            && !categories.iter().any(|(c, _)| c.id == id)
+        {
+            filtre.categorie = FiltreCategorie::Toutes;
+        }
+        filtre.tags.retain(|id| tags.iter().any(|(t, _)| t.id == *id));
+        Ok(Self {
+            resultats: base.rechercher(&filtre)?,
+            nombres: base.compter()?,
+            jours: base.jours()?,
+            titres: base.cles()?,
+            filtre,
+            categories,
+            tags,
+        })
+    }
+}
+
+/// Une base qui vient d'être ouverte, et ses pages.
+type Ouverte = (Base, Listes);
+
+fn avec_listes(base: Base) -> Resultat<Ouverte> {
+    let listes = Listes::lire(&base, Filtre::default())?;
+    Ok((base, listes))
 }
 
 /// Les anciennes versions d'une page, dont une affichée.
@@ -99,6 +154,9 @@ struct Editeur {
     images_choisies: Option<String>,
     /// Saisie au dernier enregistrement, pour détecter les modifications.
     origine: Saisie,
+    /// La page telle que la base la contenait, pour ne pas écraser sans le dire
+    /// une modification faite ailleurs.
+    lue: Option<Saisie>,
     document: Document,
     apercu: bool,
 }
@@ -118,6 +176,7 @@ impl Editeur {
             image_demandee: false,
             images_choisies: None,
             origine: Saisie::default(),
+            lue: None,
             document: Document::default(),
             apercu: true,
         };
@@ -155,6 +214,7 @@ impl Editeur {
             image_demandee: false,
             images_choisies: None,
             origine: Saisie::default(),
+            lue: Some(page.saisie()),
             document: Document::analyser(&page.contenu),
             apercu: true,
         };
@@ -202,6 +262,10 @@ enum Action {
     VoirHistorique(i64),
     /// Remettre la page dans l'état de la version affichée.
     Restaurer,
+    /// Enregistrer la page en cours d'édition.
+    Enregistrer,
+    /// Choisir des images à insérer dans la page en cours d'édition.
+    ChoisirImages,
     Supprimer(i64),
     Exporter,
     /// Choisir un fichier, puis demander confirmation avant de l'importer.
@@ -267,6 +331,9 @@ type Suite = Box<dyn FnOnce(&mut Application) + Send>;
 /// Une longue opération, menée sans figer la fenêtre.
 struct Tache {
     texte: String,
+    /// L'interface reste utilisable. Une action qui a besoin de la base attend
+    /// la fin de l'opération.
+    en_fond: bool,
     suite: Receiver<Suite>,
 }
 
@@ -285,6 +352,12 @@ enum Dialogue {
         pages: Option<u32>,
     },
     Abandonner(Action),
+    /// La page à enregistrer a été modifiée ailleurs entre-temps.
+    Conflit {
+        page: i64,
+        /// À faire une fois la page enregistrée.
+        puis: Option<Action>,
+    },
     Supprimer {
         id: i64,
         titre: String,
@@ -301,7 +374,9 @@ enum Dialogue {
 
 pub struct Application {
     ctx: Context,
+    /// Remplacée par une base vide pendant qu'une opération s'en sert.
     base: Base,
+    en_ligne: bool,
     /// Dossier de la base de ce PC, et celui des réglages.
     emplacement: Emplacement,
     /// Fichier de l'application, à remplacer pour la mettre à jour.
@@ -313,6 +388,15 @@ pub struct Application {
     /// Dernières couleurs enregistrées.
     couleurs_gardees: Couleurs,
     tache: Option<Tache>,
+    /// Action déjà confirmée, qui attend la fin de l'opération en cours.
+    suivante: Option<Action>,
+    /// Le filtre a changé pendant une opération : relire les résultats, et aussi
+    /// le panneau de gauche si c'est vrai.
+    liste_a_relire: Option<bool>,
+    /// Affichages pendant lesquels placer le curseur dans le contenu. Un seul ne
+    /// suffit pas : egui le refuse tant que le message d'attente vient de se
+    /// fermer.
+    activer_contenu: u8,
     /// Contenu affiché dont les images sont peut-être à télécharger.
     images_a_verifier: Option<String>,
     vue: Vue,
@@ -341,6 +425,7 @@ impl Application {
         let mut application = Self {
             ctx: ctx.clone(),
             base: Base::absente()?,
+            en_ligne: false,
             images: emplacement.images(),
             emplacement,
             executable,
@@ -348,6 +433,9 @@ impl Application {
             couleurs: Couleurs::default(),
             couleurs_gardees: Couleurs::default(),
             tache: None,
+            suivante: None,
+            liste_a_relire: None,
+            activer_contenu: 0,
             images_a_verifier: None,
             vue: Vue::Liste,
             filtre: Filtre::default(),
@@ -386,6 +474,17 @@ impl Application {
     where
         S: FnOnce(&mut Self) + Send + 'static,
     {
+        self.demarrer(texte.into(), false, travail);
+    }
+
+    fn demarrer<S>(
+        &mut self,
+        texte: String,
+        en_fond: bool,
+        travail: impl FnOnce() -> S + Send + 'static,
+    ) where
+        S: FnOnce(&mut Self) + Send + 'static,
+    {
         let (envoi, suite) = mpsc::channel::<Suite>();
         let ctx = self.ctx.clone();
         thread::spawn(move || {
@@ -393,11 +492,9 @@ impl Application {
             let _ = envoi.send(Box::new(travail()));
             ctx.request_repaint();
         });
-        match suite.recv_timeout(ATTENTE_DISCRETE) {
+        match suite.recv_timeout(if en_fond { ATTENTE_EN_FOND } else { ATTENTE_DISCRETE }) {
             Ok(suite) => suite(self),
-            Err(RecvTimeoutError::Timeout) => {
-                self.tache = Some(Tache { texte: texte.into(), suite });
-            }
+            Err(RecvTimeoutError::Timeout) => self.tache = Some(Tache { texte, en_fond, suite }),
             Err(RecvTimeoutError::Disconnected) => panic!("une opération s'est arrêtée"),
         }
     }
@@ -405,14 +502,35 @@ impl Application {
     /// Comme [`Self::lancer`], pour un travail qui se sert de la base.
     fn lancer_avec_base<T: Send + 'static>(
         &mut self,
-        texte: impl Into<String>,
-        travail: impl FnOnce(&Base) -> Resultat<T> + Send + 'static,
+        texte: &str,
+        travail: impl FnOnce(&mut Base) -> Resultat<T> + Send + 'static,
         suite: impl FnOnce(&mut Self, T) + Send + 'static,
     ) {
+        self.demarrer_avec_base(texte, false, travail, suite);
+    }
+
+    /// Comme [`Self::lancer_avec_base`], sans bloquer l'interface.
+    fn lancer_en_fond<T: Send + 'static>(
+        &mut self,
+        texte: &str,
+        travail: impl FnOnce(&mut Base) -> Resultat<T> + Send + 'static,
+        suite: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        self.demarrer_avec_base(texte, true, travail, suite);
+    }
+
+    fn demarrer_avec_base<T: Send + 'static>(
+        &mut self,
+        texte: &str,
+        en_fond: bool,
+        travail: impl FnOnce(&mut Base) -> Resultat<T> + Send + 'static,
+        suite: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        debug_assert!(self.tache.is_none(), "la base est déjà utilisée");
         let Some(absente) = self.retenir_erreur(Base::absente()) else { return };
-        let base = std::mem::replace(&mut self.base, absente);
-        self.lancer(texte, move || {
-            let resultat = travail(&base);
+        let mut base = std::mem::replace(&mut self.base, absente);
+        self.demarrer(texte.to_owned(), en_fond, move || {
+            let resultat = travail(&mut base);
             move |application: &mut Self| {
                 application.base = base;
                 match application.retenir_erreur(resultat) {
@@ -436,6 +554,13 @@ impl Application {
         }
     }
 
+    /// Vrai s'il faut attendre la fin de l'opération en cours pour continuer.
+    fn doit_attendre(&self) -> bool {
+        self.tache.as_ref().is_some_and(|tache| {
+            !tache.en_fond || self.suivante.is_some() || self.dialogue.is_some()
+        })
+    }
+
     // --------------------------------------------------------- Base en ligne
 
     /// Se connecte avec les derniers réglages.
@@ -445,7 +570,7 @@ impl Application {
             Some(mot_de_passe) => {
                 let reglages = self.choix.reglages.clone();
                 self.connecter(reglages, mot_de_passe, |application, resultat| match resultat {
-                    Ok(base) => application.passer_en_ligne(base),
+                    Ok(ouverte) => application.passer_en_ligne(ouverte),
                     Err(erreur) => application.erreur = Some(erreur.to_string()),
                 });
             }
@@ -472,11 +597,11 @@ impl Application {
             reglages.clone(),
             mot_de_passe,
             move |application, resultat| match resultat {
-                Ok(base) => {
+                Ok(ouverte) => {
                     let mot_de_passe =
                         formulaire.retenir.then_some(formulaire.mot_de_passe.as_str());
                     application.choix = connexion::Choix::en_ligne(reglages, mot_de_passe);
-                    application.passer_en_ligne(base);
+                    application.passer_en_ligne(ouverte);
                     let resultat = application.choix.ecrire(application.emplacement.reglages());
                     application.retenir_erreur(resultat);
                     application.proposer_copie();
@@ -496,18 +621,19 @@ impl Application {
         &mut self,
         reglages: Reglages,
         mot_de_passe: String,
-        suite: impl FnOnce(&mut Self, Resultat<Base>) + Send + 'static,
+        suite: impl FnOnce(&mut Self, Resultat<Ouverte>) + Send + 'static,
     ) {
         self.lancer(format!("Connexion à {}…", reglages.serveur), move || {
-            let base = Base::ouvrir_en_ligne(&reglages, &mot_de_passe);
-            move |application: &mut Self| suite(application, base)
+            let ouverte = Base::ouvrir_en_ligne(&reglages, &mot_de_passe).and_then(avec_listes);
+            move |application: &mut Self| suite(application, ouverte)
         });
     }
 
-    fn passer_en_ligne(&mut self, base: Base) {
+    fn passer_en_ligne(&mut self, ouverte: Ouverte) {
         let dossier = self.choix.reglages.nom_de_dossier();
         let images = self.emplacement.reglages().join("images-en-ligne").join(dossier);
-        self.changer_de_base(base, images);
+        self.changer_de_base(ouverte, images);
+        self.en_ligne = true;
     }
 
     /// Se reconnecte sans rien demander si le mot de passe est retenu.
@@ -519,34 +645,32 @@ impl Application {
         }
     }
 
-    fn changer_de_base(&mut self, base: Base, images: PathBuf) {
+    fn changer_de_base(&mut self, (base, listes): Ouverte, images: PathBuf) {
         self.base = base;
         self.images = images;
-        self.filtre = Filtre::default();
         self.vue = Vue::Liste;
+        self.liste_a_relire = None;
         // Un autre wiki peut avoir des images différentes au même endroit.
         self.ctx.forget_all_images();
-        self.actualiser();
-        if self.erreur.is_some() {
-            // Les paramètres cacheraient l'erreur.
-            self.dialogue = None;
-        }
+        self.montrer_listes(listes);
     }
 
     // ------------------------------------------------------- Base de ce PC
 
     fn utiliser_base_locale(&mut self) {
+        self.erreur = None;
         self.ouvrir_base_locale(Self::afficher_base_locale);
     }
 
     /// `suite` reçoit aussi le dossier de l'ancien wiki, s'il vient d'être copié.
     fn ouvrir_base_locale(
         &mut self,
-        suite: impl FnOnce(&mut Self, Resultat<(Base, Option<PathBuf>)>) + Send + 'static,
+        suite: impl FnOnce(&mut Self, Resultat<(Ouverte, Option<PathBuf>)>) + Send + 'static,
     ) {
         let mut emplacement = self.emplacement.clone();
         self.lancer("Ouverture du wiki…", move || {
-            let resultat = emplacement.ouvrir();
+            let resultat =
+                emplacement.ouvrir().and_then(|(base, repris)| Ok((avec_listes(base)?, repris)));
             move |application: &mut Self| {
                 application.emplacement = emplacement;
                 suite(application, resultat);
@@ -554,11 +678,11 @@ impl Application {
         });
     }
 
-    fn afficher_base_locale(&mut self, resultat: Resultat<(Base, Option<PathBuf>)>) {
+    fn afficher_base_locale(&mut self, resultat: Resultat<(Ouverte, Option<PathBuf>)>) {
         let absente = Base::absente();
         match self.retenir_erreur(resultat) {
-            Some((base, repris)) => {
-                self.passer_en_local(base);
+            Some((ouverte, repris)) => {
+                self.passer_en_local(ouverte);
                 if let Some(ancien) = repris {
                     self.dialogue = Some(Dialogue::Information {
                         titre: "Votre wiki a changé de dossier",
@@ -578,14 +702,16 @@ impl Application {
                 if let Some(absente) = self.retenir_erreur(absente) {
                     self.base = absente;
                 }
+                self.en_ligne = false;
                 self.vue = Vue::Introuvable;
                 self.dialogue = None;
             }
         }
     }
 
-    fn passer_en_local(&mut self, base: Base) {
-        self.changer_de_base(base, self.emplacement.images());
+    fn passer_en_local(&mut self, ouverte: Ouverte) {
+        self.changer_de_base(ouverte, self.emplacement.images());
+        self.en_ligne = false;
         if self.choix.en_ligne {
             self.choix.en_ligne = false;
             let resultat = self.choix.ecrire(self.emplacement.reglages());
@@ -616,6 +742,11 @@ impl Application {
             }
             return;
         };
+        self.proposer_dossier(dossier);
+    }
+
+    /// Demande quoi mettre dans ce dossier, d'après ce qu'il contient.
+    fn proposer_dossier(&mut self, dossier: PathBuf) {
         let pages = emplacement::compter(&dossier);
         if let Some(pages) = self.retenir_erreur(pages) {
             self.dialogue = Some(Dialogue::ChangerDossier { dossier, pages });
@@ -623,18 +754,24 @@ impl Application {
     }
 
     fn changer_dossier(&mut self, dossier: PathBuf, remplissage: Remplissage) {
+        self.erreur = None;
         let mut emplacement = self.emplacement.clone();
         let texte = match remplissage {
             Remplissage::Copier => "Copie de votre wiki…",
             Remplissage::Garder => "Ouverture du wiki…",
         };
         self.lancer(texte, move || {
-            let resultat = emplacement.changer(&dossier, remplissage);
+            let resultat = emplacement.changer(&dossier, remplissage).and_then(avec_listes);
             move |application: &mut Self| {
-                let Some(base) = application.retenir_erreur(resultat) else { return };
+                let Some(ouverte) = application.retenir_erreur(resultat) else { return };
+                let introuvable = matches!(application.vue, Vue::Introuvable);
                 let ancien = std::mem::replace(&mut application.emplacement, emplacement);
-                application.passer_en_local(base);
+                application.passer_en_local(ouverte);
                 if application.erreur.is_some() {
+                    return;
+                }
+                if introuvable {
+                    // Le choix ne vient pas des paramètres.
                     return;
                 }
                 application.dialogue = Some(match remplissage {
@@ -658,7 +795,8 @@ impl Application {
     /// Une base en ligne toute neuve est vide : les pages de ce PC peuvent y
     /// être copiées.
     fn proposer_copie(&mut self) {
-        if self.erreur.is_some() || self.nombres.total > 0 {
+        let inconnue = self.emplacement.est_illisible();
+        if self.erreur.is_some() || self.nombres.total > 0 || inconnue {
             return;
         }
         let pages = emplacement::compter(self.emplacement.dossier());
@@ -679,10 +817,10 @@ impl Application {
                     .and_then(|import| import.fusionner(base, &images, Mode::Ajouter));
                 // Un reste de copie ne gêne pas : la prochaine le remplacera.
                 let _ = std::fs::remove_file(&copie);
-                bilan
+                Ok((bilan?, Listes::lire(base, Filtre::default())?))
             },
-            |application, bilan| {
-                application.actualiser();
+            |application, (bilan, listes)| {
+                application.montrer_listes(listes);
                 let mut lignes = decrire(&bilan, Temps::Passe);
                 lignes.push("Les pages de ce PC n'ont pas changé.".to_owned());
                 application.dialogue =
@@ -697,44 +835,62 @@ impl Application {
             return;
         }
         let Some(contenu) = self.images_a_verifier.take() else { return };
-        if !self.base.est_en_ligne() {
+        let noms: Vec<String> = markdown::images(&contenu).into_iter().collect();
+        if !self.en_ligne || noms.is_empty() {
             return;
         }
-        let noms: Vec<String> = markdown::images(&contenu).into_iter().collect();
-        let manquantes = self.base.images_a_telecharger(&self.images, &noms);
-        let Some(manquantes) = self.retenir_erreur(manquantes).filter(|m| !m.is_empty()) else {
-            return;
-        };
         let images = self.images.clone();
-        self.lancer_avec_base(
+        self.lancer_en_fond(
             "Téléchargement des images…",
-            move |base| base.telecharger_images(&images, &manquantes),
-            |application, ()| application.ctx.forget_all_images(),
+            move |base| {
+                let manquantes = base.images_a_telecharger(&images, &noms)?;
+                base.telecharger_images(&images, &manquantes)?;
+                Ok(!manquantes.is_empty())
+            },
+            |application, nouvelles| {
+                if nouvelles {
+                    application.ctx.forget_all_images();
+                }
+            },
         );
     }
 
-    /// Recharge les listes depuis la base.
-    fn actualiser(&mut self) {
-        let resultat = self.recharger();
-        self.retenir_erreur(resultat);
+    /// Relit les pages qui correspondent au filtre, et le reste si `tout`.
+    fn relire_liste(&mut self, tout: bool) {
+        if self.tache.is_some() {
+            // Pendant la frappe d'une recherche, seul le dernier texte compte.
+            self.liste_a_relire = Some(tout || self.liste_a_relire == Some(true));
+            return;
+        }
+        let filtre = self.filtre.clone();
+        if tout {
+            self.lancer_en_fond(
+                "Recherche…",
+                move |base| Listes::lire(base, filtre),
+                Self::montrer_listes,
+            );
+        } else {
+            self.lancer_en_fond(
+                "Recherche…",
+                move |base| base.rechercher(&filtre),
+                |application, resultats| application.resultats = resultats,
+            );
+        }
     }
 
-    fn recharger(&mut self) -> Resultat<()> {
-        self.categories = self.base.categories()?;
-        self.tags = self.base.tags()?;
-        self.nombres = self.base.compter()?;
-        self.jours = self.base.jours()?;
-        self.titres = self.base.cles()?;
-        // Une catégorie ou un tag disparaît avec sa dernière page.
-        if let FiltreCategorie::Une(id) = self.filtre.categorie
-            && !self.categories.iter().any(|(c, _)| c.id == id)
-        {
-            self.filtre.categorie = FiltreCategorie::Toutes;
+    fn montrer_listes(&mut self, listes: Listes) {
+        let Listes { filtre, resultats, categories, tags, nombres, jours, titres } = listes;
+        // Sinon, l'utilisateur en a déjà choisi un autre.
+        if self.liste_a_relire.is_none() {
+            self.filtre = filtre;
+            self.ordre = self.filtre.journal.unwrap_or(self.ordre);
         }
-        self.filtre.tags.retain(|id| self.tags.iter().any(|(t, _)| t.id == *id));
-        self.ordre = self.filtre.journal.unwrap_or(self.ordre);
-        self.resultats = self.base.rechercher(&self.filtre)?;
-        Ok(())
+        self.resultats = resultats;
+        self.categories = categories;
+        self.tags = tags;
+        self.nombres = nombres;
+        self.jours = jours;
+        self.titres = titres;
     }
 
     fn retenir_erreur<T, E: Display>(&mut self, resultat: Result<T, E>) -> Option<T> {
@@ -770,6 +926,10 @@ impl Application {
     }
 
     fn executer(&mut self, action: Action, ctx: &Context, fenetre: &eframe::Frame) {
+        if self.tache.is_some() && !matches!(action, Action::Lister(_)) {
+            self.suivante = Some(action);
+            return;
+        }
         self.erreur = None;
         match action {
             Action::Lister(filtre) => {
@@ -780,37 +940,19 @@ impl Application {
                     && filtre == Filtre { texte: filtre.texte.clone(), ..self.filtre.clone() };
                 self.filtre = filtre;
                 self.vue = Vue::Liste;
-                if frappe {
-                    let resultats = self.base.rechercher(&self.filtre);
-                    if let Some(resultats) = self.retenir_erreur(resultats) {
-                        self.resultats = resultats;
-                    }
-                } else {
-                    self.actualiser();
-                }
+                self.relire_liste(!frappe);
             }
             Action::Ouvrir(id) => self.ouvrir(id),
-            Action::OuvrirJour(jour) => {
-                let page = self.base.page_du_jour(jour);
-                match self.retenir_erreur(page) {
-                    Some(Some(id)) => self.ouvrir(id),
-                    Some(None) => {
-                        self.editer(Editeur::du_jour(jour), ctx);
-                        ctx.memory_mut(|m| m.request_focus(Id::unique(CONTENU)));
-                    }
-                    None => {}
-                }
-            }
+            Action::OuvrirJour(jour) => self.ouvrir_ou_creer(
+                move |base| base.page_du_jour(jour),
+                move || Editeur::du_jour(jour),
+            ),
             Action::OuvrirTitre(titre) => {
-                let page = self.base.page_titree(&titre);
-                match self.retenir_erreur(page) {
-                    Some(Some(id)) => self.ouvrir(id),
-                    Some(None) => {
-                        self.editer(Editeur::titree(titre), ctx);
-                        ctx.memory_mut(|m| m.request_focus(Id::unique(CONTENU)));
-                    }
-                    None => {}
-                }
+                let cherche = titre.clone();
+                self.ouvrir_ou_creer(
+                    move |base| base.page_titree(&cherche),
+                    move || Editeur::titree(titre),
+                );
             }
             Action::Creer => {
                 // Reprend la catégorie que l'utilisateur est en train de consulter.
@@ -819,35 +961,46 @@ impl Application {
                     _ => None,
                 };
                 let nom = categorie.map(|(c, _)| c.nom.clone()).unwrap_or_default();
-                self.editer(Editeur::nouveau(nom), ctx);
+                self.editer(Editeur::nouveau(nom));
                 ctx.memory_mut(|m| m.request_focus(Id::unique("titre")));
             }
             Action::Modifier(id) => {
-                let page = self.base.lire(id);
-                if let Some(page) = self.retenir_erreur(page) {
-                    self.images_a_verifier = Some(page.contenu.clone());
-                    self.editer(Editeur::modifier(&page), ctx);
-                }
+                self.lancer_avec_base(
+                    "Ouverture de la page…",
+                    move |base| base.lire(id),
+                    |application, page| {
+                        application.images_a_verifier = Some(page.contenu.clone());
+                        application.editer(Editeur::modifier(&page));
+                    },
+                );
             }
-            Action::VoirHistorique(id) => {
-                let lu = self.base.lire(id).and_then(|page| Ok((page, self.base.versions(id)?)));
-                if let Some((page, versions)) = self.retenir_erreur(lu) {
-                    self.images_a_verifier = versions.first().map(|v| v.saisie.contenu.clone());
-                    let document = versions
-                        .first()
-                        .map(|v| Document::analyser(&v.saisie.contenu))
-                        .unwrap_or_default();
+            Action::VoirHistorique(id) => self.lancer_avec_base(
+                "Ouverture de l'historique…",
+                move |base| Ok((base.lire(id)?, base.versions(id)?)),
+                |application, (page, versions)| {
+                    let contenu = versions.first().map(|v| v.saisie.contenu.clone());
+                    let document = contenu.as_deref().map(Document::analyser).unwrap_or_default();
+                    application.images_a_verifier = contenu;
                     let historique = Historique { page, versions, choisie: 0, document };
-                    self.vue = Vue::Historique(Box::new(historique));
-                }
-            }
+                    application.vue = Vue::Historique(Box::new(historique));
+                },
+            ),
             Action::Restaurer => self.restaurer(),
+            Action::Enregistrer => self.enregistrer(false, None),
+            Action::ChoisirImages => self.choisir_images(fenetre),
             Action::Supprimer(id) => {
-                let resultat = self.base.supprimer(id);
-                if self.retenir_erreur(resultat).is_some() {
-                    self.vue = Vue::Liste;
-                    self.actualiser();
-                }
+                let filtre = self.filtre.clone();
+                self.lancer_avec_base(
+                    "Suppression…",
+                    move |base| {
+                        base.supprimer(id)?;
+                        Listes::lire(base, filtre)
+                    },
+                    |application, listes| {
+                        application.vue = Vue::Liste;
+                        application.montrer_listes(listes);
+                    },
+                );
             }
             Action::Exporter => self.exporter(fenetre),
             Action::Importer => {
@@ -912,39 +1065,65 @@ impl Application {
         });
     }
 
-    fn editer(&mut self, editeur: Editeur, ctx: &Context) {
+    fn editer(&mut self, editeur: Editeur) {
         self.vue = Vue::Edition(Box::new(editeur));
         // Sinon, Ctrl+Z ramènerait le contenu de la page modifiée avant.
-        TextEditState::default().store(ctx, Id::unique(CONTENU));
+        TextEditState::default().store(&self.ctx, Id::unique(CONTENU));
     }
 
     fn ouvrir(&mut self, id: i64) {
-        let page = self.base.lire(id);
-        if let Some(page) = self.retenir_erreur(page) {
-            let renvois = self.base.renvois(&page);
-            let renvois = self.retenir_erreur(renvois).unwrap_or_default();
-            let document = Document::analyser(&page.contenu);
-            self.images_a_verifier = Some(page.contenu.clone());
-            self.vue = Vue::Lecture(Box::new(Lecture { page, document, renvois }));
-        }
+        self.lancer_avec_base(
+            "Ouverture de la page…",
+            move |base| Lecture::lire(base, id),
+            Self::montrer_page,
+        );
+    }
+
+    /// Ouvre la page que `chercher` trouve, ou commence celle de `creer`.
+    fn ouvrir_ou_creer(
+        &mut self,
+        chercher: impl FnOnce(&Base) -> Resultat<Option<i64>> + Send + 'static,
+        creer: impl FnOnce() -> Editeur + Send + 'static,
+    ) {
+        self.lancer_avec_base(
+            "Ouverture de la page…",
+            move |base| chercher(base)?.map(|id| Lecture::lire(base, id)).transpose(),
+            |application, lecture| match lecture {
+                Some(lecture) => application.montrer_page(lecture),
+                None => {
+                    application.editer(creer());
+                    application.activer_contenu = 2;
+                }
+            },
+        );
+    }
+
+    fn montrer_page(&mut self, lecture: Lecture) {
+        self.images_a_verifier = Some(lecture.page.contenu.clone());
+        self.vue = Vue::Lecture(Box::new(lecture));
     }
 
     fn restaurer(&mut self) {
         let Vue::Historique(historique) = &self.vue else { return };
         let Some(version) = historique.versions.get(historique.choisie).cloned() else { return };
-        let resultat = self.base.restaurer(historique.page.id, &version);
-        let page = historique.page.id;
-        if self.retenir_erreur(resultat).is_none() {
-            return;
-        }
-        self.ouvrir(page);
-        self.actualiser();
-        if let Vue::Lecture(lecture) = &self.vue {
-            let lignes = ecarts_de_restauration(&lecture.page, &version.saisie);
-            if !lignes.is_empty() {
-                self.dialogue = Some(Dialogue::Information { titre: "Version restaurée", lignes });
-            }
-        }
+        let (page, filtre) = (historique.page.id, self.filtre.clone());
+        self.lancer_avec_base(
+            "Restauration…",
+            move |base| {
+                base.restaurer(page, &version)?;
+                let lecture = Lecture::lire(base, page)?;
+                let ecarts = ecarts_de_restauration(&lecture.page, &version.saisie);
+                Ok((lecture, ecarts, Listes::lire(base, filtre)?))
+            },
+            |application, (lecture, lignes, listes)| {
+                application.montrer_page(lecture);
+                application.montrer_listes(listes);
+                if !lignes.is_empty() {
+                    application.dialogue =
+                        Some(Dialogue::Information { titre: "Version restaurée", lignes });
+                }
+            },
+        );
     }
 
     fn exporter(&mut self, fenetre: &eframe::Frame) {
@@ -982,16 +1161,17 @@ impl Application {
             "Import en cours…",
             move |base| {
                 // Un échec n'arrête pas ici : des images ont pu changer.
-                Ok(import.appliquer(base, &images, &sauvegardes, mode))
+                let resultat = import.appliquer(base, &images, &sauvegardes, mode);
+                Ok(resultat.and_then(|fait| Ok((fait, Listes::lire(base, Filtre::default())?))))
             },
             |application, resultat| {
                 application.ctx.forget_all_images();
-                let Some((bilan, sauvegarde)) = application.retenir_erreur(resultat) else {
+                let Some(((bilan, sauvegarde), listes)) = application.retenir_erreur(resultat)
+                else {
                     return;
                 };
-                application.filtre = Filtre::default();
                 application.vue = Vue::Liste;
-                application.actualiser();
+                application.montrer_listes(listes);
                 let mut lignes = decrire(&bilan, Temps::Passe);
                 lignes.push(format!(
                     "Votre ancien wiki est sauvegardé dans {}",
@@ -1036,16 +1216,48 @@ impl Application {
         );
     }
 
-    /// Enregistre la page en cours d'édition. Renvoie `false` en cas d'échec,
-    /// l'éditeur restant alors ouvert avec son contenu.
-    fn enregistrer(&mut self) -> bool {
-        let Vue::Edition(editeur) = &self.vue else { return false };
-        let resultat = self.base.enregistrer(editeur.id, &editeur.saisie());
+    /// Enregistre la page en cours d'édition, puis fait l'action demandée. En cas
+    /// d'échec, l'éditeur reste ouvert avec son contenu. `remplacer` enregistre
+    /// même si la page a été modifiée ailleurs.
+    fn enregistrer(&mut self, remplacer: bool, puis: Option<Action>) {
+        let Vue::Edition(editeur) = &self.vue else { return };
+        let (id, saisie) = (editeur.id, editeur.saisie());
+        let lue = editeur.lue.clone().filter(|_| !remplacer);
+        let filtre = self.filtre.clone();
         self.erreur = None;
-        let Some(id) = self.retenir_erreur(resultat) else { return false };
-        self.ouvrir(id);
-        self.actualiser();
-        true
+        self.lancer_avec_base(
+            "Enregistrement…",
+            move |base| {
+                let id = match base.enregistrer_depuis(id, &saisie, lue.as_ref()) {
+                    Err(Erreur::PageModifiee) => return Ok(None),
+                    resultat => resultat?,
+                };
+                // La page est enregistrée, même si la suite échoue.
+                Ok(Some((Lecture::lire(base, id), Listes::lire(base, filtre))))
+            },
+            move |application, enregistree| {
+                // La fermeture de la fenêtre a pu être demandée entre-temps.
+                let puis = match application.dialogue.take() {
+                    Some(Dialogue::Abandonner(action)) => Some(action),
+                    _ => puis,
+                };
+                let Some((lecture, listes)) = enregistree else {
+                    if let Some(page) = id {
+                        application.dialogue = Some(Dialogue::Conflit { page, puis });
+                    }
+                    return;
+                };
+                application.vue = Vue::Liste;
+                if let Some(lecture) = application.retenir_erreur(lecture) {
+                    application.montrer_page(lecture);
+                }
+                if let Some(listes) = application.retenir_erreur(listes) {
+                    application.montrer_listes(listes);
+                }
+                application.suivante = puis;
+                application.ctx.request_repaint();
+            },
+        );
     }
 
     // ------------------------------------------------------------ Affichage
@@ -1112,7 +1324,7 @@ impl Application {
             let dans_la_liste = matches!(self.vue, Vue::Liste);
             let journal = self.filtre.journal.is_some();
 
-            if self.base.est_en_ligne() {
+            if self.en_ligne {
                 titre_de_section(ui, "Base en ligne");
                 let Reglages { serveur, base, .. } = &self.choix.reglages;
                 ui.add(
@@ -1224,6 +1436,7 @@ impl Application {
                 let filtre_actif = self.filtre != Filtre::default();
                 ui.horizontal(|ui| {
                     let nombre = match self.resultats.len() {
+                        _ if self.tache.is_some() => "Recherche…".to_owned(),
                         0 => "Aucune page trouvée".to_owned(),
                         1 => "1 page".to_owned(),
                         LIMITE_RESULTATS => format!("Les {LIMITE_RESULTATS} premières pages"),
@@ -1261,7 +1474,6 @@ impl Application {
                 .on_hover_text("Les pages de la base en ligne n'y sont pas")
                 .clicked()
             {
-                self.erreur = None;
                 self.utiliser_base_locale();
             }
         });
@@ -1273,12 +1485,14 @@ impl Application {
             ui.heading("Le wiki de ce PC ne s'ouvre pas");
             ui.label(self.emplacement.dossier().display().to_string());
             ui.add_space(10.0);
-            if ui.add(bouton_principal(ui, "Réessayer")).clicked() {
-                self.erreur = None;
+            if self.emplacement.est_illisible() {
+                if ui.add(bouton_principal(ui, "Utiliser le dossier habituel…")).clicked() {
+                    self.proposer_dossier(self.emplacement.reglages().to_owned());
+                }
+            } else if ui.add(bouton_principal(ui, "Réessayer")).clicked() {
                 self.utiliser_base_locale();
             }
             if ui.button("Choisir un autre dossier…").clicked() {
-                self.erreur = None;
                 self.choisir_dossier(fenetre);
             }
             if self.choix.en_ligne && ui.button("Revenir à la base en ligne").clicked() {
@@ -1684,8 +1898,9 @@ impl Application {
                 });
             });
 
-        if enregistrer && self.tache.is_none() {
-            self.enregistrer();
+        if enregistrer {
+            // Avant les autres actions : elle n'a rien à faire confirmer.
+            self.suivante = Some(Action::Enregistrer);
         }
     }
 
@@ -1698,13 +1913,15 @@ impl Application {
             ChercherMiseAJour,
             Executer(Action),
             EnregistrerPuis(Action),
+            /// Enregistrer malgré une modification faite ailleurs.
+            Remplacer(Option<Action>),
             Importer(Mode),
             Connecter,
             Copier,
             ChangerDossier(Remplissage),
         }
 
-        if let Some(tache) = &self.tache {
+        if let Some(tache) = self.tache.as_ref().filter(|_| self.doit_attendre()) {
             let cadre = Frame::popup(&ctx.global_style()).inner_margin(20);
             Modal::new(Id::unique("tache")).frame(cadre).show(ctx, |ui| {
                 ui.set_width(360.0);
@@ -1746,7 +1963,7 @@ impl Application {
                 Dialogue::Parametres => {
                     ui.label(RichText::new("Paramètres").family(gras()).size(18.0));
                     ui.add_space(8.0);
-                    let en_ligne = self.base.est_en_ligne();
+                    let en_ligne = self.en_ligne;
                     ui.horizontal(|ui| {
                         ui.label("Emplacement du wiki");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1938,6 +2155,30 @@ impl Application {
                         }
                     });
                 }
+                Dialogue::Conflit { page, puis } => {
+                    let titre = "Cette page a été modifiée ailleurs";
+                    ui.label(RichText::new(titre).family(gras()).size(18.0));
+                    ui.label(
+                        "Une autre fenêtre ou un autre PC l'a enregistrée depuis que vous l'avez \
+                         ouverte. Si vous la remplacez, l'autre version restera dans l'historique \
+                         de la page.",
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(bouton_principal(ui, "Remplacer par la mienne")).clicked() {
+                            choix = Some(Choix::Remplacer(puis.take()));
+                        }
+                        let rouge = ui.visuals().error_fg_color;
+                        let abandonner = RichText::new("Abandonner la mienne").color(rouge);
+                        if ui.button(abandonner).clicked() {
+                            choix =
+                                Some(Choix::Executer(puis.take().unwrap_or(Action::Ouvrir(*page))));
+                        }
+                        if ui.button("Annuler").clicked() {
+                            choix = Some(Choix::Rester);
+                        }
+                    });
+                }
                 Dialogue::Supprimer { id, titre } => {
                     ui.label(RichText::new("Supprimer cette page ?").family(gras()).size(18.0));
                     ui.label(format!(
@@ -2063,11 +2304,8 @@ impl Application {
                 self.chercher_mise_a_jour();
             }
             Choix::Executer(action) => self.executer(action, ctx, fenetre),
-            Choix::EnregistrerPuis(action) => {
-                if self.enregistrer() {
-                    self.executer(action, ctx, fenetre);
-                }
-            }
+            Choix::EnregistrerPuis(action) => self.enregistrer(false, Some(action)),
+            Choix::Remplacer(puis) => self.enregistrer(true, puis),
             Choix::Connecter => {
                 if let Some(Dialogue::Connexion(formulaire)) = dialogue {
                     self.valider_connexion(formulaire);
@@ -2093,6 +2331,13 @@ impl eframe::App for Application {
         let ctx = ui.ctx().clone();
         let mut actions = Vec::new();
         self.suivre_tache();
+        if self.tache.is_none() {
+            if let Some(action) = self.suivante.take() {
+                self.executer(action, &ctx, fenetre);
+            } else if let Some(tout) = self.liste_a_relire.take() {
+                self.relire_liste(tout);
+            }
+        }
 
         if ctx.input(|i| i.viewport().close_requested())
             && !self.fermeture_confirmee
@@ -2103,7 +2348,7 @@ impl eframe::App for Application {
         }
 
         // Un dialogue ouvert bloque la souris, mais pas les raccourcis clavier.
-        let bloque = self.dialogue.is_some() || self.tache.is_some();
+        let bloque = self.dialogue.is_some() || self.doit_attendre();
         let couleurs = matches!(self.dialogue, Some(Dialogue::Couleurs(_)));
         let contenu = |ui: &mut Ui| {
             if couleurs {
@@ -2156,12 +2401,19 @@ impl eframe::App for Application {
         if let Vue::Edition(editeur) = &mut self.vue
             && std::mem::take(&mut editeur.image_demandee)
         {
-            self.choisir_images(fenetre);
+            self.suivante = Some(Action::ChoisirImages);
         }
         self.verifier_images();
         self.afficher_dialogue(&ctx, fenetre);
         self.suivre_couleurs(&ctx);
-        if !bloque && let Some(action) = actions.into_iter().next() {
+        if self.activer_contenu > 0 {
+            self.activer_contenu -= 1;
+            ctx.memory_mut(|m| m.request_focus(Id::unique(CONTENU)));
+            ctx.request_repaint();
+        }
+        if self.suivante.is_some() {
+            ctx.request_repaint();
+        } else if !bloque && let Some(action) = actions.into_iter().next() {
             self.demander(action, &ctx, fenetre);
         }
     }
@@ -2234,13 +2486,18 @@ fn decrire(bilan: &Bilan, temps: Temps) -> Vec<String> {
     match bilan.images_renommees.len() {
         0 => {}
         1 => lignes.push(format!(
-            "1 image a le même nom qu'une des vôtres. Elle a été ajoutée sous le nom {noms}. Pour \
-             l'afficher dans les pages importées, corrigez-y son nom."
+            "1 image a le même nom qu'une des vôtres. Elle a été ajoutée sous le nom {noms}."
         )),
         n => lignes.push(format!(
             "{n} images ont le même nom qu'une des vôtres. Elles ont été ajoutées sous les noms \
-             {noms}. Pour les afficher dans les pages importées, corrigez-y leur nom."
+             {noms}."
         )),
+    }
+    if !bilan.pages_a_corriger.is_empty() {
+        lignes.push(format!(
+            "Corrigez vous-même le nom de l'image dans {} : l'application n'a pas pu le faire.",
+            enumerer(&bilan.pages_a_corriger)
+        ));
     }
     if bilan.images_ignorees > 0 {
         lignes.push(accorder(
