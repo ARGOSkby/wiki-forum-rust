@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeSet, HashSet},
+    fmt::Display,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
     thread,
@@ -30,6 +31,7 @@ use crate::{
     emplacement::{self, Emplacement, Remplissage},
     images,
     markdown::{self, Document},
+    mise_a_jour::{self, MiseAJour, Numero},
     outils::{self, Outil},
     texte::{nettoyer, plier},
 };
@@ -211,6 +213,8 @@ enum Action {
     UtiliserBaseEnLigne,
     /// Choisir un autre dossier pour la base de ce PC.
     ChoisirDossier,
+    /// Remplacer l'application par cette version, puis la relancer.
+    Installer(MiseAJour),
     Quitter,
 }
 
@@ -286,6 +290,8 @@ enum Dialogue {
         titre: String,
     },
     Importer(Box<Import>),
+    /// Proposer d'installer une nouvelle version.
+    MettreAJour(MiseAJour),
     /// Compte rendu d'une opération réussie.
     Information {
         titre: &'static str,
@@ -298,6 +304,8 @@ pub struct Application {
     base: Base,
     /// Dossier de la base de ce PC, et celui des réglages.
     emplacement: Emplacement,
+    /// Fichier de l'application, à remplacer pour la mettre à jour.
+    executable: PathBuf,
     /// Images de la base utilisée.
     images: PathBuf,
     choix: connexion::Choix,
@@ -325,12 +333,17 @@ pub struct Application {
 }
 
 impl Application {
-    pub fn new(emplacement: Emplacement, ctx: &Context) -> Result<Self, Erreur> {
+    pub fn new(
+        emplacement: Emplacement,
+        executable: PathBuf,
+        ctx: &Context,
+    ) -> Result<Self, Erreur> {
         let mut application = Self {
             ctx: ctx.clone(),
             base: Base::absente()?,
             images: emplacement.images(),
             emplacement,
+            executable,
             choix: connexion::Choix::default(),
             couleurs: Couleurs::default(),
             couleurs_gardees: Couleurs::default(),
@@ -724,7 +737,7 @@ impl Application {
         Ok(())
     }
 
-    fn retenir_erreur<T>(&mut self, resultat: Resultat<T>) -> Option<T> {
+    fn retenir_erreur<T, E: Display>(&mut self, resultat: Result<T, E>) -> Option<T> {
         match resultat {
             Ok(valeur) => Some(valeur),
             Err(erreur) => {
@@ -853,11 +866,50 @@ impl Application {
             Action::UtiliserBaseLocale => self.utiliser_base_locale(),
             Action::UtiliserBaseEnLigne => self.utiliser_base_en_ligne(),
             Action::ChoisirDossier => self.choisir_dossier(fenetre),
-            Action::Quitter => {
-                self.fermeture_confirmee = true;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
+            Action::Installer(mise_a_jour) => self.installer(mise_a_jour),
+            Action::Quitter => self.quitter(),
         }
+    }
+
+    fn quitter(&mut self) {
+        self.fermeture_confirmee = true;
+        self.ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    fn chercher_mise_a_jour(&mut self) {
+        self.lancer("Recherche d'une mise à jour…", || {
+            let resultat = mise_a_jour::chercher();
+            move |application: &mut Self| {
+                let trouvee = application.retenir_erreur(resultat);
+                // En cas d'erreur, les paramètres la cacheraient.
+                application.dialogue = trouvee.map(|trouvee| match trouvee {
+                    Some(mise_a_jour) => Dialogue::MettreAJour(mise_a_jour),
+                    None => Dialogue::Information {
+                        titre: "L'application est à jour",
+                        lignes: vec![format!(
+                            "Vous avez la dernière version, {}.",
+                            Numero::actuel()
+                        )],
+                    },
+                });
+            }
+        });
+    }
+
+    fn installer(&mut self, mise_a_jour: MiseAJour) {
+        // Sinon, il cacherait une erreur.
+        self.dialogue = None;
+        let executable = self.executable.clone();
+        self.lancer(format!("Installation de la version {}…", mise_a_jour.version), move || {
+            let resultat = mise_a_jour
+                .installer(&executable)
+                .and_then(|()| mise_a_jour::relancer(&executable));
+            move |application: &mut Self| {
+                if application.retenir_erreur(resultat).is_some() {
+                    application.quitter();
+                }
+            }
+        });
     }
 
     fn editer(&mut self, editeur: Editeur, ctx: &Context) {
@@ -903,7 +955,7 @@ impl Application {
         let Some(fichier) = choix else { return };
         // Vérifié ici aussi, car la base en ligne ne sait rien de ce fichier.
         if est_le_meme_fichier(&fichier, &self.emplacement.base()) {
-            self.retenir_erreur::<()>(Err(Erreur::FichierDuWiki));
+            self.retenir_erreur::<(), _>(Err(Erreur::FichierDuWiki));
             return;
         }
         let images = self.images.clone();
@@ -1643,6 +1695,7 @@ impl Application {
             /// Exécuter, après confirmation si une page modifiée serait perdue.
             Demander(Action),
             ReglerCouleurs,
+            ChercherMiseAJour,
             Executer(Action),
             EnregistrerPuis(Action),
             Importer(Mode),
@@ -1774,6 +1827,9 @@ impl Application {
                     ui.horizontal(|ui| {
                         let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
                         ui.label(RichText::new(version).weak());
+                        if ui.button("Rechercher une mise à jour").clicked() {
+                            choix = Some(Choix::ChercherMiseAJour);
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("Fermer").clicked() {
                                 choix = Some(Choix::Rester);
@@ -1950,6 +2006,24 @@ impl Application {
                         }
                     });
                 }
+                Dialogue::MettreAJour(mise_a_jour) => {
+                    let titre = format!("La version {} est disponible", mise_a_jour.version);
+                    ui.label(RichText::new(titre).family(gras()).size(18.0));
+                    ui.label(format!(
+                        "Vous avez la version {}. L'application va télécharger la nouvelle, puis \
+                         redémarrer. Vos pages et vos réglages ne changent pas.",
+                        Numero::actuel()
+                    ));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(bouton_principal(ui, "Mettre à jour")).clicked() {
+                            choix = Some(Choix::Demander(Action::Installer(mise_a_jour.clone())));
+                        }
+                        if ui.button("Plus tard").clicked() {
+                            choix = Some(Choix::Rester);
+                        }
+                    });
+                }
                 Dialogue::Information { titre, lignes } => {
                     ui.label(RichText::new(*titre).family(gras()).size(18.0));
                     for ligne in lignes {
@@ -1983,6 +2057,10 @@ impl Application {
             Choix::ReglerCouleurs => {
                 let selecteur = Selecteur::nouveau(ctx.theme(), &self.couleurs);
                 self.dialogue = Some(Dialogue::Couleurs(selecteur));
+            }
+            Choix::ChercherMiseAJour => {
+                self.erreur = None;
+                self.chercher_mise_a_jour();
             }
             Choix::Executer(action) => self.executer(action, ctx, fenetre),
             Choix::EnregistrerPuis(action) => {
