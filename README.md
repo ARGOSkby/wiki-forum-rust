@@ -16,7 +16,8 @@ se trouve dans `C:\Utilisateurs\<nom>\Wiki Forum` :
 - `emplacement.json`, `connexion.json` et `couleurs.json` sont les réglages.
 
 Le wiki peut aussi se trouver dans une base MySQL sur un serveur : voir « Base en
-ligne ». Sans ce choix, l'application ne se connecte à rien.
+ligne ». Sinon, l'application ne se connecte à Internet que pour chercher une mise
+à jour, quand on le lui demande.
 
 | Raccourci | Action |
 |---|---|
@@ -171,6 +172,20 @@ L'export et l'import portent sur le wiki affiché.
 - **Mot de passe.** Les réglages sont dans `connexion.json`. Le mot de
   passe y est chiffré par Windows : il est à saisir à nouveau sur un autre PC.
 
+## Mettre à jour l'application
+
+Dans « Paramètres », « Rechercher une mise à jour » regarde si une version plus
+récente a été publiée sur GitHub. « Mettre à jour » la télécharge, vérifie le
+fichier reçu, remplace l'exécutable là où il se trouve, sous le même nom, puis
+relance l'application. Les pages et les réglages ne changent pas. Si quelque chose
+échoue avant la fin, la version actuelle reste en place.
+
+L'ancien exécutable devient un fichier `.ancien`, supprimé au redémarrage. Il faut
+pouvoir écrire dans le dossier de l'application. Ce bouton existe depuis la version
+0.10 : pour y passer, remplacer l'exécutable à la main une dernière fois.
+
+La recherche se fait sans compte : elle ne marche que si le dépôt GitHub est public.
+
 ## Compilation
 
 Avec [Rust](https://rustup.rs) 1.95 ou plus récent :
@@ -199,7 +214,9 @@ Le workflow « MySQL » les lance sur GitHub quand le stockage change.
    sur « Run workflow ».
 
 Le workflow attend que « Windows » ait testé et compilé ce commit de `main`, puis
-crée la release avec un `.zip` qui contient seulement cet exécutable.
+crée la release avec un `.zip` qui contient seulement cet exécutable. Le bouton de
+mise à jour a besoin du nom `wiki-forum-v<version>.zip` et du fichier
+`wiki-forum.exe` : ne pas les changer.
 
 ## Organisation du code
 
@@ -213,6 +230,7 @@ crée la release avec un `.zip` qui contient seulement cet exécutable.
 | `src/application.rs` | Interface |
 | `src/emplacement.rs` | Dossier de la base du PC |
 | `src/connexion.rs` | Choix de la base, gardé dans les réglages |
+| `src/mise_a_jour.rs` | Recherche et installation d'une nouvelle version |
 | `src/calendrier.rs` | Dates en français et choix d'un jour |
 | `src/outils.rs` | Barres d'outils Markdown de l'éditeur |
 | `src/images.rs` | Copie des images choisies dans l'éditeur |

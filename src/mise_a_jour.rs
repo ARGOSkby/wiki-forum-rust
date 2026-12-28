@@ -1,0 +1,384 @@
+//! Recherche d'une nouvelle version sur GitHub, et remplacement de l'exécutable.
+
+use std::{
+    fmt, fs,
+    io::{self, Cursor, Read, Write},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
+use ureq::{
+    Agent,
+    tls::{RootCerts, TlsConfig},
+};
+
+const DERNIERE: &str = "https://api.github.com/repos/ARGOSkby/wiki-forum-rust/releases/latest";
+const EXECUTABLE: &str = "wiki-forum.exe";
+/// Bien plus que l'application : protège seulement la mémoire du PC.
+const TAILLE_MAX: u64 = 200 * 1024 * 1024;
+
+#[derive(Debug)]
+pub enum Erreur {
+    /// Aucune version publiée, ou le dépôt n'est pas public.
+    AucuneVersion,
+    /// GitHub limite le nombre de demandes par heure.
+    TropDeDemandes,
+    Reseau(ureq::Error),
+    /// La version publiée n'a pas la forme prévue.
+    VersionInvalide,
+    /// Le fichier reçu n'est pas celui que GitHub annonce.
+    FichierAbime,
+    Remplacement(PathBuf, io::Error),
+    /// La nouvelle version est en place, mais ne s'est pas lancée.
+    Relance(io::Error),
+}
+
+impl fmt::Display for Erreur {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AucuneVersion => {
+                write!(f, "Aucune version de l'application n'est accessible sur GitHub.")
+            }
+            Self::TropDeDemandes => {
+                write!(f, "GitHub refuse la demande pour le moment. Réessayez dans une heure.")
+            }
+            Self::Reseau(e) => write!(
+                f,
+                "Impossible de joindre GitHub. Vérifiez la connexion à Internet, puis réessayez. \
+                 ({e})"
+            ),
+            Self::VersionInvalide => {
+                write!(f, "La dernière version publiée ne contient pas l'application attendue.")
+            }
+            Self::FichierAbime => write!(
+                f,
+                "Le fichier téléchargé est abîmé. L'application n'a pas été modifiée. Réessayez."
+            ),
+            Self::Remplacement(dossier, e) => write!(
+                f,
+                "Impossible de remplacer l'application dans {}. Fermez ses autres fenêtres et \
+                 vérifiez que vous pouvez écrire dans ce dossier. ({e})",
+                dossier.display()
+            ),
+            Self::Relance(e) => write!(
+                f,
+                "La mise à jour est installée, mais l'application n'a pas pu redémarrer. Fermez-la, \
+                 puis rouvrez-la. ({e})"
+            ),
+        }
+    }
+}
+
+impl From<ureq::Error> for Erreur {
+    fn from(e: ureq::Error) -> Self {
+        match e {
+            ureq::Error::StatusCode(404) => Self::AucuneVersion,
+            ureq::Error::StatusCode(403 | 429) => Self::TropDeDemandes,
+            e => Self::Reseau(e),
+        }
+    }
+}
+
+type Resultat<T> = Result<T, Erreur>;
+
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub struct Numero([u32; 3]);
+
+impl Numero {
+    /// Lit « 1.2.3 » ou « v1.2.3 ».
+    fn lire(texte: &str) -> Option<Self> {
+        let nombres: Result<Vec<u32>, _> =
+            texte.strip_prefix('v').unwrap_or(texte).split('.').map(str::parse).collect();
+        Some(Self(nombres.ok()?.try_into().ok()?))
+    }
+
+    pub fn actuel() -> Self {
+        Self::lire(env!("CARGO_PKG_VERSION")).expect("la version de Cargo.toml a trois nombres")
+    }
+}
+
+impl fmt::Display for Numero {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [a, b, c] = self.0;
+        write!(f, "{a}.{b}.{c}")
+    }
+}
+
+/// Une version plus récente que celle-ci.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MiseAJour {
+    pub version: Numero,
+    adresse: String,
+    /// SHA-256 du `.zip`, en hexadécimal.
+    empreinte: String,
+}
+
+/// Ce que GitHub répond, en partie.
+#[derive(Deserialize)]
+struct Publication {
+    tag_name: String,
+    assets: Vec<Fichier>,
+}
+
+#[derive(Deserialize)]
+struct Fichier {
+    name: String,
+    browser_download_url: String,
+    digest: Option<String>,
+}
+
+/// Cherche une version plus récente. `None` si celle-ci est la dernière.
+pub fn chercher() -> Resultat<Option<MiseAJour>> {
+    chercher_a(DERNIERE, Numero::actuel())
+}
+
+fn chercher_a(adresse: &str, actuelle: Numero) -> Resultat<Option<MiseAJour>> {
+    let texte = client(Duration::from_secs(20))
+        .get(adresse)
+        .header("Accept", "application/vnd.github+json")
+        .call()?
+        .body_mut()
+        .read_to_string()?;
+    let publication: Publication =
+        serde_json::from_str(&texte).map_err(|_| Erreur::VersionInvalide)?;
+    let version = Numero::lire(&publication.tag_name).ok_or(Erreur::VersionInvalide)?;
+    if version <= actuelle {
+        return Ok(None);
+    }
+    let nom = format!("wiki-forum-v{version}.zip");
+    let fichier =
+        publication.assets.into_iter().find(|f| f.name == nom).ok_or(Erreur::VersionInvalide)?;
+    let empreinte = fichier
+        .digest
+        .as_deref()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .ok_or(Erreur::VersionInvalide)?
+        .to_owned();
+    Ok(Some(MiseAJour { version, adresse: fichier.browser_download_url, empreinte }))
+}
+
+impl MiseAJour {
+    /// Télécharge cette version et la met à la place de `executable`, qui peut
+    /// être en cours d'utilisation. En cas d'échec, il reste tel quel.
+    pub fn installer(&self, executable: &Path) -> Resultat<()> {
+        let archive = client(Duration::from_secs(600))
+            .get(&self.adresse)
+            .call()?
+            .body_mut()
+            .with_config()
+            .limit(TAILLE_MAX)
+            .read_to_vec()?;
+        let empreinte: String =
+            Sha256::digest(&archive).iter().map(|octet| format!("{octet:02x}")).collect();
+        if !empreinte.eq_ignore_ascii_case(&self.empreinte) {
+            return Err(Erreur::FichierAbime);
+        }
+        remplacer(executable, &extraire(&archive)?)
+    }
+}
+
+fn client(duree_max: Duration) -> Agent {
+    // Déprécié faute de résister aux ordinateurs quantiques, sans importance pour
+    // un fichier public. La base en ligne utilise déjà cette bibliothèque.
+    #[allow(deprecated)]
+    let chiffrement = Arc::new(rustls::crypto::ring::default_provider());
+    // Les certificats de Windows : certains antivirus y ajoutent le leur.
+    let tls = TlsConfig::builder()
+        .root_certs(RootCerts::PlatformVerifier)
+        .unversioned_rustls_crypto_provider(chiffrement)
+        .build();
+    Agent::config_builder()
+        .tls_config(tls)
+        .https_only(!cfg!(test))
+        .user_agent("wiki-forum")
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(duree_max))
+        .build()
+        .into()
+}
+
+fn extraire(archive: &[u8]) -> Resultat<Vec<u8>> {
+    let invalide = |_| Erreur::VersionInvalide;
+    let mut archive = zip::ZipArchive::new(Cursor::new(archive)).map_err(invalide)?;
+    let fichier = archive.by_name(EXECUTABLE).map_err(invalide)?;
+    let mut contenu = Vec::new();
+    fichier.take(TAILLE_MAX).read_to_end(&mut contenu).map_err(|_| Erreur::FichierAbime)?;
+    // Tout exécutable de Windows commence ainsi.
+    if contenu.starts_with(b"MZ") { Ok(contenu) } else { Err(Erreur::VersionInvalide) }
+}
+
+/// Windows interdit de modifier un exécutable en cours d'utilisation, mais
+/// permet de le renommer.
+fn remplacer(executable: &Path, contenu: &[u8]) -> Resultat<()> {
+    let dossier = executable.parent().unwrap_or(Path::new(""));
+    let echec = |e| Erreur::Remplacement(dossier.to_owned(), e);
+    let mut nouveau = NamedTempFile::new_in(dossier).map_err(echec)?;
+    nouveau.write_all(contenu).map_err(echec)?;
+    nouveau.as_file().sync_all().map_err(echec)?;
+    let ancien = ancien(executable);
+    fs::rename(executable, &ancien).map_err(echec)?;
+    if let Err(e) = nouveau.persist(executable) {
+        // Sans cela, il n'y aurait plus d'application du tout.
+        let _ = fs::rename(&ancien, executable);
+        return Err(echec(e.error));
+    }
+    Ok(())
+}
+
+/// Nom provisoire de la version remplacée.
+fn ancien(executable: &Path) -> PathBuf {
+    executable.with_extension("ancien")
+}
+
+pub fn relancer(executable: &Path) -> Resultat<()> {
+    Command::new(executable).spawn().map(drop).map_err(Erreur::Relance)
+}
+
+/// Supprime la version remplacée, dès que sa fenêtre s'est fermée.
+pub fn nettoyer(executable: &Path) {
+    let ancien = ancien(executable);
+    if !ancien.is_file() {
+        return;
+    }
+    thread::spawn(move || {
+        for _ in 0..60 {
+            if fs::remove_file(&ancien).is_ok() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+    };
+
+    use zip::write::SimpleFileOptions;
+
+    use super::*;
+
+    /// Répond la même chose à une seule demande, et renvoie son adresse.
+    fn serveur(statut: &str, corps: Vec<u8>) -> String {
+        let ecoute = TcpListener::bind("127.0.0.1:0").unwrap();
+        let adresse = format!("http://{}/", ecoute.local_addr().unwrap());
+        let entete = format!("HTTP/1.1 {statut}\r\nContent-Length: {}\r\n\r\n", corps.len());
+        thread::spawn(move || {
+            let (mut client, _) = ecoute.accept().unwrap();
+            let lignes = BufReader::new(client.try_clone().unwrap()).lines();
+            lignes.map_while(Result::ok).take_while(|ligne| !ligne.is_empty()).for_each(drop);
+            client.write_all(entete.as_bytes()).unwrap();
+            client.write_all(&corps).unwrap();
+        });
+        adresse
+    }
+
+    fn publication(version: &str, fichier: &str) -> Vec<u8> {
+        serde_json::json!({
+            "tag_name": version,
+            "assets": [{
+                "name": fichier,
+                "browser_download_url": "https://exemple.fr/a.zip",
+                "digest": "sha256:abcd",
+            }],
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn archive(nom: &str, contenu: &[u8]) -> Vec<u8> {
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        archive.start_file(nom, SimpleFileOptions::default()).unwrap();
+        archive.write_all(contenu).unwrap();
+        archive.finish().unwrap().into_inner()
+    }
+
+    fn mise_a_jour(archive: Vec<u8>) -> MiseAJour {
+        let empreinte = Sha256::digest(&archive).iter().map(|o| format!("{o:02x}")).collect();
+        let version = Numero([1, 0, 0]);
+        MiseAJour { version, adresse: serveur("200 OK", archive), empreinte }
+    }
+
+    #[test]
+    fn numeros() {
+        let lire = |texte| Numero::lire(texte).unwrap();
+        assert!(lire("v0.10.0") > lire("0.9.12"));
+        assert_eq!(lire("v0.8.1").to_string(), "0.8.1");
+        for texte in ["", "v1.2", "1.2.3.4", "1.2.3-beta"] {
+            assert_eq!(Numero::lire(texte), None, "{texte}");
+        }
+    }
+
+    #[test]
+    fn recherche() {
+        let chercher = |statut, corps| chercher_a(&serveur(statut, corps), Numero([0, 9, 0]));
+        let trouvee = chercher("200 OK", publication("v0.10.0", "wiki-forum-v0.10.0.zip"));
+        let trouvee = trouvee.unwrap().unwrap();
+        assert_eq!(trouvee.version, Numero([0, 10, 0]));
+        assert_eq!((&*trouvee.adresse, &*trouvee.empreinte), ("https://exemple.fr/a.zip", "abcd"));
+
+        for version in ["v0.9.0", "v0.8.1"] {
+            assert_eq!(chercher("200 OK", publication(version, "a.zip")).unwrap(), None);
+        }
+        let autre_fichier = chercher("200 OK", publication("v0.10.0", "a.zip"));
+        assert!(matches!(autre_fichier, Err(Erreur::VersionInvalide)));
+        assert!(matches!(chercher("200 OK", b"?".into()), Err(Erreur::VersionInvalide)));
+        assert!(matches!(chercher("404 Not Found", vec![]), Err(Erreur::AucuneVersion)));
+        assert!(matches!(chercher("403 Forbidden", vec![]), Err(Erreur::TropDeDemandes)));
+        let ferme = chercher_a("http://127.0.0.1:1/", Numero([0, 9, 0]));
+        assert!(matches!(ferme, Err(Erreur::Reseau(_))));
+    }
+
+    /// Vérifie avec le vrai GitHub que Windows accepte son certificat. Depuis
+    /// GitHub Actions, la limite de demandes est parfois déjà atteinte.
+    #[cfg(windows)]
+    #[test]
+    fn recherche_sur_github() {
+        let resultat = chercher_a(DERNIERE, Numero([0, 0, 0]));
+        assert!(matches!(resultat, Ok(Some(_)) | Err(Erreur::TropDeDemandes)), "{resultat:?}");
+    }
+
+    #[test]
+    fn installation() {
+        let dossier = tempfile::tempdir().unwrap();
+        let executable = dossier.path().join("Mon wiki.exe");
+        fs::write(&executable, "ancienne").unwrap();
+        // Reste d'une mise à jour précédente.
+        fs::write(ancien(&executable), "très ancienne").unwrap();
+
+        mise_a_jour(archive(EXECUTABLE, b"MZ nouvelle")).installer(&executable).unwrap();
+        assert_eq!(fs::read(&executable).unwrap(), b"MZ nouvelle");
+        assert_eq!(fs::read(ancien(&executable)).unwrap(), b"ancienne");
+        assert_eq!(fs::read_dir(dossier.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn echec_sans_changement() {
+        let dossier = tempfile::tempdir().unwrap();
+        let executable = dossier.path().join(EXECUTABLE);
+        fs::write(&executable, "ancienne").unwrap();
+
+        let mut abimee = mise_a_jour(archive(EXECUTABLE, b"MZ"));
+        abimee.empreinte = "00".into();
+        assert!(matches!(abimee.installer(&executable), Err(Erreur::FichierAbime)));
+        for archive in [archive("autre.exe", b"MZ"), archive(EXECUTABLE, b"?"), b"?".into()] {
+            let resultat = mise_a_jour(archive).installer(&executable);
+            assert!(matches!(resultat, Err(Erreur::VersionInvalide)));
+        }
+        let absent = dossier.path().join("absent/wiki-forum.exe");
+        let resultat = mise_a_jour(archive(EXECUTABLE, b"MZ")).installer(&absent);
+        assert!(matches!(resultat, Err(Erreur::Remplacement(..))));
+
+        assert_eq!(fs::read(&executable).unwrap(), b"ancienne");
+        assert_eq!(fs::read_dir(dossier.path()).unwrap().count(), 1);
+    }
+}

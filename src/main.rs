@@ -10,6 +10,7 @@ mod couleurs;
 mod emplacement;
 mod images;
 mod markdown;
+mod mise_a_jour;
 mod outils;
 mod texte;
 
@@ -31,7 +32,9 @@ fn lancer() -> Result<(), Box<dyn Error>> {
     let reglages = std::env::home_dir()
         .ok_or("Impossible de trouver le dossier de l'utilisateur.")?
         .join(emplacement::NOM_DOSSIER);
-    let ancien = std::env::current_exe()?.with_file_name("donnees");
+    let executable = std::env::current_exe()?;
+    mise_a_jour::nettoyer(&executable);
+    let ancien = executable.with_file_name("donnees");
     let emplacement = emplacement::Emplacement::lire(reglages, ancien)?;
 
     let icone = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icone.png"))?;
@@ -52,7 +55,7 @@ fn lancer() -> Result<(), Box<dyn Error>> {
         Box::new(|cc| {
             apparence::installer(&cc.egui_ctx);
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            Ok(Box::new(application::Application::new(emplacement, &cc.egui_ctx)?))
+            Ok(Box::new(application::Application::new(emplacement, executable, &cc.egui_ctx)?))
         }),
     )
     .map_err(|e| format!("Impossible d'ouvrir la fenêtre :\n\n{e}").into())
