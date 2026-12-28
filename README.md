@@ -57,8 +57,13 @@ texte. Un lien rouge mène à une page qui n'existe pas encore : cliquer dessus 
 crée avec ce titre.
 
 En bas de chaque page, « Pages qui renvoient ici » donne la liste des pages qui
-contiennent un lien vers elle. Renommer une page ne corrige pas les liens des
-autres pages : ils deviennent rouges, et sont à modifier à la main.
+contiennent un lien vers elle.
+
+Quand une page est renommée, les liens qui y mènent sont corrigés dans toutes les
+pages. Le texte choisi après `|` ne change pas. Les pages corrigées gardent leur
+date, et leur ancien contenu rejoint leur historique. Un titre qui contient `|`,
+`[[` ou `]]` ne peut pas s'écrire dans un lien : les liens gardent alors l'ancien
+titre et deviennent rouges.
 
 ## Notes journalières
 
